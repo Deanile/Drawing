@@ -1,0 +1,31 @@
+# Python / uv
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+dist/
+build/
+*.egg-info/
+
+# Environment & Secrets
+.env
+.env.local
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Generated forensic evidence & exported reports (keep generator scripts)
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+sample_data/*.log
+sample_data/*_history
+reports/
