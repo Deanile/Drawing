@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -10,6 +11,7 @@ from streamlit.testing.v1 import AppTest
 
 from agent.investigator import ForensicInvestigator
 from agent.tools import ForensicToolkit, get_openai_tools_schema
+from core.models import EvidenceMetadata, UnifiedEvent
 from sample_data.generate_mock_db import generate_all_mock_evidence
 
 
@@ -48,6 +50,21 @@ def test_toolkit_end_to_end_anomaly_and_report(tmp_path: Path) -> None:
     assert anomalies["overall_risk_level"] == "CRITICAL"
     seq_os = {seq["os_type"] for seq in anomalies["detected_attack_sequences"]}
     assert seq_os == {"macos", "windows", "linux"}
+    sequence_severity = {
+        seq["os_type"]: seq["severity"]
+        for seq in anomalies["detected_attack_sequences"]
+        if seq["os_type"] in {"macos", "windows"}
+    }
+    assert sequence_severity == {"macos": "CRITICAL", "windows": "HIGH"}
+    linux_sequence = next(
+        seq for seq in anomalies["detected_attack_sequences"] if seq["os_type"] == "linux"
+    )
+    assert linux_sequence["failed_attempts"] == 5
+    assert linux_sequence["severity"] == "CRITICAL"
+    assert linux_sequence["archive_stage_detected"] is True
+    assert linux_sequence["transfer_stage_detected"] is True
+    assert linux_sequence["anti_forensics_temporal_match"] is True
+    assert linux_sequence["anti_forensics_attribution"] == "temporal_only"
 
     report_res = toolkit.export_forensic_report(
         title="Cross-Platform Exfiltration Incident",
@@ -60,6 +77,160 @@ def test_toolkit_end_to_end_anomaly_and_report(tmp_path: Path) -> None:
     assert "SHA-256" in report_res["markdown_content"]
     assert "<!DOCTYPE html>" in report_res["html_content"]
     assert "RISK LEVEL: CRITICAL" in report_res["html_content"]
+
+
+def test_off_hours_and_daytime_sensitive_events_do_not_escalate_together(
+    tmp_path: Path,
+) -> None:
+    auth_log = tmp_path / "auth.log"
+    auth_log.write_text(
+        "2026-12-15T01:10:00+08:00 host-a sshd[100]: Failed password for alice "
+        "from 203.0.113.10 port 50000 ssh2\n"
+        "2026-12-15T10:00:00+08:00 host-a sudo: alice : TTY=pts/0 ; PWD=/home/alice ; "
+        "USER=root ; COMMAND=/usr/bin/systemctl status ssh\n",
+        encoding="utf-8",
+    )
+    toolkit = ForensicToolkit()
+
+    result = toolkit.ingest_and_verify_evidence([str(auth_log)])
+    assert result["status"] == "ok"
+
+    anomalies = toolkit.detect_suspicious_anomalies(
+        work_hour_start=9, work_hour_end=18, tz_offset_hours=8
+    )
+    assert anomalies["off_hours_events_count"] == 1
+    assert anomalies["sensitive_tool_events_count"] == 1
+    assert anomalies["off_hours_sensitive_events_count"] == 0
+    assert anomalies["overall_risk_level"] == "LOW"
+    assert anomalies["detected_attack_sequences"] == []
+
+
+def test_linux_attack_chain_requires_matching_account_ip_and_time_window(
+    tmp_path: Path,
+) -> None:
+    auth_log = tmp_path / "auth.log"
+    auth_log.write_text(
+        "2026-12-15T01:00:00+08:00 host-a sshd[100]: Failed password for alice "
+        "from 203.0.113.10 port 50000 ssh2\n"
+        "2026-12-15T01:01:00+08:00 host-a sshd[101]: Failed password for alice "
+        "from 203.0.113.10 port 50001 ssh2\n"
+        "2026-12-15T01:02:00+08:00 host-a sshd[102]: Failed password for alice "
+        "from 203.0.113.10 port 50002 ssh2\n"
+        "2026-12-15T01:05:00+08:00 host-a sshd[103]: Accepted password for bob "
+        "from 203.0.113.10 port 51000 ssh2\n"
+        "2026-12-15T01:06:00+08:00 host-a sshd[104]: Accepted password for alice "
+        "from 203.0.113.11 port 51001 ssh2\n"
+        "2026-12-15T01:07:00+08:00 host-a sudo: bob : TTY=pts/0 ; PWD=/home/bob ; "
+        "USER=root ; COMMAND=/usr/bin/tar -czf /tmp/archive.tar /data\n"
+        "2026-12-15T02:00:00+08:00 host-a sshd[105]: Accepted password for alice "
+        "from 203.0.113.10 port 51002 ssh2\n"
+        "2026-12-15T02:05:00+08:00 host-a sudo: alice : TTY=pts/0 ; PWD=/home/alice ; "
+        "USER=root ; COMMAND=/usr/bin/tar -czf /tmp/archive.tar /data\n",
+        encoding="utf-8",
+    )
+    toolkit = ForensicToolkit()
+
+    result = toolkit.ingest_and_verify_evidence([str(auth_log)])
+    assert result["status"] == "ok"
+
+    anomalies = toolkit.detect_suspicious_anomalies(
+        work_hour_start=9, work_hour_end=18, tz_offset_hours=8
+    )
+    linux_sequences = [
+        seq for seq in anomalies["detected_attack_sequences"] if seq["os_type"] == "linux"
+    ]
+    assert [seq["pattern"] for seq in linux_sequences] == [
+        "Repeated SSH Authentication Failures"
+    ]
+    assert linux_sequences[0]["failed_attempts"] == 3
+    assert anomalies["overall_risk_level"] == "MEDIUM"
+
+
+def test_linux_archive_without_transfer_is_not_critical(tmp_path: Path) -> None:
+    auth_log = tmp_path / "auth.log"
+    auth_log.write_text(
+        "2026-12-15T01:00:00+08:00 host-a sshd[100]: Failed password for alice "
+        "from 203.0.113.10 port 50000 ssh2\n"
+        "2026-12-15T01:01:00+08:00 host-a sshd[101]: Failed password for alice "
+        "from 203.0.113.10 port 50001 ssh2\n"
+        "2026-12-15T01:02:00+08:00 host-a sshd[102]: Failed password for alice "
+        "from 203.0.113.10 port 50002 ssh2\n"
+        "2026-12-15T01:03:00+08:00 host-a sshd[103]: Accepted password for alice "
+        "from 203.0.113.10 port 51000 ssh2\n"
+        "2026-12-15T01:04:00+08:00 host-a sudo: alice : TTY=pts/0 ; PWD=/home/alice ; "
+        "USER=root ; COMMAND=/usr/bin/tar -czf /tmp/archive.tar /data\n",
+        encoding="utf-8",
+    )
+    toolkit = ForensicToolkit()
+
+    result = toolkit.ingest_and_verify_evidence([str(auth_log)])
+    assert result["status"] == "ok"
+
+    anomalies = toolkit.detect_suspicious_anomalies(
+        work_hour_start=9, work_hour_end=18, tz_offset_hours=8
+    )
+    linux_sequence = next(
+        seq for seq in anomalies["detected_attack_sequences"] if seq["os_type"] == "linux"
+    )
+    assert linux_sequence["archive_stage_detected"] is True
+    assert linux_sequence["transfer_stage_detected"] is False
+    assert linux_sequence["severity"] == "HIGH"
+    assert anomalies["overall_risk_level"] == "HIGH"
+
+
+def test_desktop_unlock_after_transfer_does_not_make_sequence_critical() -> None:
+    toolkit = ForensicToolkit()
+    start = datetime(2026, 12, 14, 17, 50, tzinfo=timezone.utc)
+    events = [
+        UnifiedEvent(
+            event_id="terminal",
+            timestamp_utc=start,
+            os_type="macos",
+            artifact_source="mock_knowledgeC.db",
+            event_category="app_usage",
+            actor_or_app="com.apple.Terminal",
+            action="foreground_usage",
+        ),
+        UnifiedEvent(
+            event_id="telegram",
+            timestamp_utc=start.replace(minute=51),
+            os_type="macos",
+            artifact_source="mock_knowledgeC.db",
+            event_category="app_usage",
+            actor_or_app="ru.keepcoder.Telegram",
+            action="foreground_usage",
+        ),
+        UnifiedEvent(
+            event_id="later-unlock",
+            timestamp_utc=start.replace(minute=52),
+            os_type="macos",
+            artifact_source="mock_knowledgeC.db",
+            event_category="device_state",
+            actor_or_app="macOS Device",
+            action="unlocked",
+        ),
+    ]
+    metadata = EvidenceMetadata(
+        file_name="mock_knowledgeC.db",
+        file_path="mock_knowledgeC.db",
+        file_size_bytes=1,
+        sha256="a" * 64,
+        md5="b" * 32,
+        detected_os="macos",
+        artifact_type="knowledgeC",
+        ingested_at_utc=datetime.now(timezone.utc),
+        event_count=len(events),
+    )
+    toolkit.db.add_evidence(metadata, events)
+
+    anomalies = toolkit.detect_suspicious_anomalies(
+        work_hour_start=9, work_hour_end=18, tz_offset_hours=8
+    )
+    mac_sequence = next(
+        seq for seq in anomalies["detected_attack_sequences"] if seq["os_type"] == "macos"
+    )
+    assert mac_sequence["severity"] == "HIGH"
+    assert mac_sequence["end_utc"] == events[1].timestamp_utc.isoformat()
 
 
 def test_openai_tools_schema_completeness() -> None:

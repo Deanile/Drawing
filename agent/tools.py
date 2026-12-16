@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import html
+import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -30,6 +31,7 @@ _SENSITIVE_KEYWORDS: tuple[str, ...] = (
     "wget",
     "telegram",
     "slack",
+    "slackmacgap",
     "discord",
     "history -c",
     "rm -rf",
@@ -39,12 +41,16 @@ _SENSITIVE_KEYWORDS: tuple[str, ...] = (
 _EXFIL_COMMS_KEYWORDS: tuple[str, ...] = (
     "telegram",
     "slack",
+    "slackmacgap",
     "discord",
     "scp",
     "rsync",
     "curl",
     "wget",
 )
+
+_ARCHIVE_KEYWORDS: tuple[str, ...] = ("tar", "zip", "7z", "7zfm", "compress-archive")
+_TRANSFER_COMMAND_KEYWORDS: tuple[str, ...] = ("scp", "rsync", "curl", "wget")
 
 _ARCHIVE_OR_SHELL_KEYWORDS: tuple[str, ...] = (
     "terminal",
@@ -54,11 +60,15 @@ _ARCHIVE_OR_SHELL_KEYWORDS: tuple[str, ...] = (
     "cmd.exe",
     "finder",
     "7z",
+    "7zfm",
     "tar",
     "zip",
     "compress-archive",
     "sudo",
 )
+
+_SSH_FAILURE_WINDOW = timedelta(minutes=15)
+_POST_LOGIN_WINDOW = timedelta(minutes=30)
 
 
 def _is_off_hours(local_hour: int, work_start: int, work_end: int) -> bool:
@@ -70,6 +80,11 @@ def _is_off_hours(local_hour: int, work_start: int, work_end: int) -> bool:
 def _event_searchable_text(event: UnifiedEvent) -> str:
     parts = [event.actor_or_app, event.action, str(event.details)]
     return " ".join(parts).lower()
+
+
+def _contains_keyword(text: str, keyword: str) -> bool:
+    """Match a keyword as a token, not as part of an unrelated word or field name."""
+    return re.search(rf"(?<!\w){re.escape(keyword)}(?!\w)", text, re.IGNORECASE) is not None
 
 
 def _event_to_dict(event: UnifiedEvent, tz_offset_hours: int = 8) -> dict[str, Any]:
@@ -370,7 +385,9 @@ class ForensicToolkit:
         work_hour_end: int = 18,
         tz_offset_hours: int = 8,
     ) -> dict[str, Any]:
-        """Detect off-hours activities, sensitive tools, and multi-stage attack/exfiltration sequences.
+        """Detect off-hours activity and correlate signals into attack sequences.
+
+        Off-hours or sensitive-tool use alone is contextual evidence, not a high-risk verdict.
 
         Args:
             work_hour_start: Start of normal working hours in local time (0-23, default 9).
@@ -386,22 +403,25 @@ class ForensicToolkit:
 
         off_hours_events: list[dict[str, Any]] = []
         sensitive_events: list[dict[str, Any]] = []
+        off_hours_sensitive_events_count = 0
         flagged_event_ids: set[str] = set()
 
         for ev in events:
             local_dt = ev.timestamp_utc.astimezone(local_tz)
             searchable = _event_searchable_text(ev)
+            is_off_hours = _is_off_hours(local_dt.hour, work_hour_start, work_hour_end)
+            is_sensitive = any(_contains_keyword(searchable, kw) for kw in _SENSITIVE_KEYWORDS) or bool(
+                ev.details.get("sensitive_command")
+            )
 
-            if _is_off_hours(local_dt.hour, work_hour_start, work_hour_end):
+            if is_off_hours:
                 off_hours_events.append(_event_to_dict(ev, tz_offset_hours=tz_offset_hours))
                 flagged_event_ids.add(ev.event_id)
 
-            if any(kw in searchable for kw in _SENSITIVE_KEYWORDS) or ev.details.get(
-                "sensitive_command"
-            ):
+            if is_sensitive:
                 sensitive_events.append(_event_to_dict(ev, tz_offset_hours=tz_offset_hours))
-                if _is_off_hours(local_dt.hour, work_hour_start, work_hour_end):
-                    flagged_event_ids.add(ev.event_id)
+            if is_off_hours and is_sensitive:
+                off_hours_sensitive_events_count += 1
 
         sequences: list[dict[str, Any]] = []
 
@@ -416,7 +436,7 @@ class ForensicToolkit:
                 txt = _event_searchable_text(ev)
                 is_trigger = (
                     ev.action in ("unlocked", "screen_backlit")
-                    or any(k in txt for k in _ARCHIVE_OR_SHELL_KEYWORDS)
+                    or any(_contains_keyword(txt, k) for k in _ARCHIVE_OR_SHELL_KEYWORDS)
                 )
                 if not is_trigger:
                     continue
@@ -426,43 +446,73 @@ class ForensicToolkit:
                     for cand in os_events[idx:]
                     if cand.timestamp_utc - ev.timestamp_utc <= window
                 ]
-                has_unlock = any(c.action in ("unlocked", "screen_backlit") for c in burst)
-                has_shell_or_archive = any(
-                    any(k in _event_searchable_text(c) for k in _ARCHIVE_OR_SHELL_KEYWORDS)
-                    for c in burst
-                )
-                has_comms = any(
-                    any(k in _event_searchable_text(c) for k in _EXFIL_COMMS_KEYWORDS)
-                    for c in burst
-                )
+                staging_events = [
+                    cand
+                    for cand in burst
+                    if any(
+                        _contains_keyword(_event_searchable_text(cand), keyword)
+                        for keyword in _ARCHIVE_OR_SHELL_KEYWORDS
+                    )
+                ]
+                if not staging_events:
+                    continue
 
-                if has_shell_or_archive and has_comms:
-                    for c in burst:
+                first_staging = staging_events[0]
+                first_comms = next(
+                    (
+                        cand
+                        for cand in burst
+                        if cand.event_id != first_staging.event_id
+                        and cand.timestamp_utc >= first_staging.timestamp_utc
+                        and any(
+                            _contains_keyword(_event_searchable_text(cand), keyword)
+                            for keyword in _EXFIL_COMMS_KEYWORDS
+                        )
+                    ),
+                    None,
+                )
+                if first_comms is not None:
+                    sequence_events = [
+                        cand
+                        for cand in burst
+                        if cand.timestamp_utc <= first_comms.timestamp_utc
+                    ]
+                    has_wake = any(
+                        cand.timestamp_utc <= first_staging.timestamp_utc
+                        and cand.action in ("unlocked", "screen_backlit")
+                        for cand in sequence_events
+                    )
+                    has_physical_unlock = any(
+                        cand.timestamp_utc <= first_staging.timestamp_utc
+                        and cand.action == "unlocked"
+                        for cand in sequence_events
+                    )
+                    for c in sequence_events:
                         flagged_event_ids.add(c.event_id)
                     actors_seq = []
-                    for c in burst:
+                    for c in sequence_events:
                         label = f"{c.actor_or_app} ({c.action})"
                         if not actors_seq or actors_seq[-1] != label:
                             actors_seq.append(label)
                     sequences.append(
                         {
                             "os_type": os_name,
-                            "severity": "CRITICAL" if has_unlock or os_name == "windows" else "HIGH",
+                            "severity": "CRITICAL" if has_physical_unlock else "HIGH",
                             "pattern": "Off-Hours Interactive Staging & Exfiltration Sequence",
-                            "start_utc": burst[0].timestamp_utc.isoformat(),
-                            "end_utc": burst[-1].timestamp_utc.isoformat(),
-                            "start_local": burst[0].timestamp_utc.astimezone(local_tz).isoformat(),
+                            "start_utc": sequence_events[0].timestamp_utc.isoformat(),
+                            "end_utc": sequence_events[-1].timestamp_utc.isoformat(),
+                            "start_local": sequence_events[0].timestamp_utc.astimezone(local_tz).isoformat(),
                             "steps": actors_seq[:12],
                             "description": (
                                 f"Detected rapid off-hours switching on {os_name} between "
-                                f"{'physical unlock/display wake, ' if has_unlock else ''}"
+                                f"{'physical unlock/display wake, ' if has_wake else ''}"
                                 f"shell/archive tools and external messaging/transfer channels."
                             ),
                         }
                     )
                     break
 
-        # 2. Detect Linux SSH brute force -> Accepted -> sudo/tar/scp -> anti-forensics (history -c)
+        # 2. Correlate Linux SSH failures with a later login and same-host activity.
         linux_events = [ev for ev in events if ev.os_type == "linux"]
         failed_ssh = [ev for ev in linux_events if ev.action == "ssh_login_failed"]
         accepted_ssh = [ev for ev in linux_events if ev.action == "ssh_login_success"]
@@ -470,68 +520,206 @@ class ForensicToolkit:
         anti_forensic = [
             ev
             for ev in linux_events
-            if "history -c" in _event_searchable_text(ev)
-            or "rm -rf" in _event_searchable_text(ev)
+            if _contains_keyword(_event_searchable_text(ev), "history -c")
+            or _contains_keyword(_event_searchable_text(ev), "rm -rf")
         ]
 
-        if len(failed_ssh) >= 3:
-            for ev in failed_ssh + accepted_ssh + sudo_events + anti_forensic:
-                flagged_event_ids.add(ev.event_id)
+        linked_failure_ids: set[str] = set()
+        for success in accepted_ssh:
+            source_ip = str(success.details.get("source_ip") or "")
+            host = str(success.details.get("host") or "").casefold()
+            account = success.actor_or_app.casefold()
+            if not source_ip or not host:
+                continue
 
-            ips = sorted(
+            recent_failures = [
+                ev
+                for ev in failed_ssh
+                if str(ev.details.get("source_ip") or "") == source_ip
+                and str(ev.details.get("host") or "").casefold() == host
+                and ev.timestamp_utc <= success.timestamp_utc
+                and success.timestamp_utc - ev.timestamp_utc <= _SSH_FAILURE_WINDOW
+            ]
+            if len(recent_failures) < 3 or not any(
+                ev.actor_or_app.casefold() == account for ev in recent_failures
+            ):
+                continue
+            if any(ev.event_id in linked_failure_ids for ev in recent_failures):
+                continue
+
+            post_login_sudo = [
+                ev
+                for ev in sudo_events
+                if str(ev.details.get("host") or "").casefold() == host
+                and ev.actor_or_app.casefold() == account
+                and timedelta(0) <= ev.timestamp_utc - success.timestamp_utc <= _POST_LOGIN_WINDOW
+            ]
+            sensitive_sudo = [
+                ev
+                for ev in post_login_sudo
+                if any(
+                    _contains_keyword(
+                        str(ev.details.get("command_args") or ""), keyword
+                    )
+                    for keyword in _ARCHIVE_OR_SHELL_KEYWORDS + _EXFIL_COMMS_KEYWORDS
+                )
+            ]
+            post_login_command_text = [
+                str(ev.details.get("command_args") or "").casefold()
+                for ev in post_login_sudo
+            ]
+            archive_detected = any(
+                _contains_keyword(command, keyword)
+                for keyword in _ARCHIVE_KEYWORDS
+                for command in post_login_command_text
+            )
+            transfer_detected = any(
+                _contains_keyword(command, keyword)
+                for keyword in _TRANSFER_COMMAND_KEYWORDS
+                for command in post_login_command_text
+            )
+            nearby_anti_forensics = [
+                ev
+                for ev in anti_forensic
+                if timedelta(0) <= ev.timestamp_utc - success.timestamp_utc <= _POST_LOGIN_WINDOW
+                and (
+                    not ev.details.get("host")
+                    or str(ev.details.get("host")).casefold() == host
+                )
+            ]
+            host_matched_anti_forensics = [
+                ev
+                for ev in nearby_anti_forensics
+                if str(ev.details.get("host") or "").casefold() == host
+            ]
+            success_is_off_hours = _is_off_hours(
+                success.timestamp_utc.astimezone(local_tz).hour,
+                work_hour_start,
+                work_hour_end,
+            )
+
+            if success_is_off_hours and archive_detected and transfer_detected:
+                severity = "CRITICAL"
+            elif success_is_off_hours or sensitive_sudo:
+                severity = "HIGH"
+            else:
+                severity = "MEDIUM"
+
+            if sensitive_sudo:
+                pattern = "SSH Failures -> Successful Login -> Sensitive sudo Command"
+            elif post_login_sudo:
+                pattern = "SSH Failures -> Successful Login -> sudo Command"
+            else:
+                pattern = "SSH Failures -> Successful Login"
+
+            correlated_events = (
+                recent_failures + [success] + post_login_sudo + host_matched_anti_forensics
+            )
+            correlated_events.sort(key=lambda ev: ev.timestamp_utc)
+            start_event = correlated_events[0]
+            end_event = correlated_events[-1]
+            event_ids = sorted({ev.event_id for ev in correlated_events})
+            linked_failure_ids.update(ev.event_id for ev in recent_failures)
+            flagged_event_ids.update(event_ids)
+
+            steps = [f"{len(recent_failures)} failed SSH attempts from {source_ip}"]
+            steps.append(f"SSH login accepted for {success.actor_or_app}")
+            steps.extend(
+                f"sudo: {ev.details.get('command_args', '')}" for ev in post_login_sudo
+            )
+            if host_matched_anti_forensics:
+                steps.append("Nearby trace-clearing command in Linux evidence")
+
+            sequences.append(
                 {
-                    str(ev.details.get("source_ip"))
-                    for ev in failed_ssh + accepted_ssh
-                    if ev.details.get("source_ip")
+                    "os_type": "linux",
+                    "severity": severity,
+                    "pattern": pattern,
+                    "start_utc": start_event.timestamp_utc.isoformat(),
+                    "end_utc": end_event.timestamp_utc.isoformat(),
+                    "start_local": start_event.timestamp_utc.astimezone(local_tz).isoformat(),
+                    "source_ips": [source_ip],
+                    "host": success.details.get("host"),
+                    "account": success.actor_or_app,
+                    "failed_attempts": len(recent_failures),
+                    "archive_stage_detected": archive_detected,
+                    "transfer_stage_detected": transfer_detected,
+                    "anti_forensics_detected": bool(host_matched_anti_forensics),
+                    "anti_forensics_temporal_match": bool(nearby_anti_forensics),
+                    "anti_forensics_attribution": (
+                        "host_matched"
+                        if host_matched_anti_forensics
+                        else "temporal_only"
+                        if nearby_anti_forensics
+                        else "none"
+                    ),
+                    "steps": steps,
+                    "event_ids": event_ids,
+                    "description": (
+                        f"Observed {len(recent_failures)} SSH failures from {source_ip} on {host} "
+                        f"within 15 minutes before a successful login for {success.actor_or_app}. "
+                        f"{len(post_login_sudo)} same-host sudo command(s) by that account followed "
+                        f"within 30 minutes."
+                        + (
+                            " A trace-clearing command also appears nearby, but its host is not present "
+                            "in the shell-history record."
+                            if nearby_anti_forensics and not host_matched_anti_forensics
+                            else ""
+                        )
+                    ),
                 }
             )
-            compromised_off_hours = [
-                ev
-                for ev in accepted_ssh
-                if _is_off_hours(
-                    ev.timestamp_utc.astimezone(local_tz).hour,
-                    work_hour_start,
-                    work_hour_end,
-                )
-            ]
-            involved = failed_ssh + compromised_off_hours + [
-                ev
-                for ev in sudo_events + anti_forensic
-                if _is_off_hours(
-                    ev.timestamp_utc.astimezone(local_tz).hour,
-                    work_hour_start,
-                    work_hour_end,
-                )
-            ]
-            if involved:
-                involved.sort(key=lambda e: e.timestamp_utc)
+
+        # Keep repeated failures visible without claiming a successful compromise.
+        failure_groups: dict[tuple[str, str], list[UnifiedEvent]] = {}
+        for ev in failed_ssh:
+            host = str(ev.details.get("host") or "").casefold()
+            source_ip = str(ev.details.get("source_ip") or "")
+            if host and source_ip and ev.event_id not in linked_failure_ids:
+                failure_groups.setdefault((host, source_ip), []).append(ev)
+
+        for (host, source_ip), group in failure_groups.items():
+            group.sort(key=lambda ev: ev.timestamp_utc)
+            for idx, first in enumerate(group):
+                cluster = [
+                    ev
+                    for ev in group[idx:]
+                    if ev.timestamp_utc - first.timestamp_utc <= _SSH_FAILURE_WINDOW
+                ]
+                if len(cluster) < 3:
+                    continue
+
+                event_ids = sorted(ev.event_id for ev in cluster)
+                flagged_event_ids.update(event_ids)
                 sequences.append(
                     {
                         "os_type": "linux",
-                        "severity": "CRITICAL" if (compromised_off_hours or anti_forensic) else "HIGH",
-                        "pattern": "SSH Brute-Force -> Privilege Escalation -> Anti-Forensics",
-                        "start_utc": involved[0].timestamp_utc.isoformat(),
-                        "end_utc": involved[-1].timestamp_utc.isoformat(),
-                        "start_local": involved[0].timestamp_utc.astimezone(local_tz).isoformat(),
-                        "source_ips": ips,
-                        "failed_attempts": len(failed_ssh),
-                        "anti_forensics_detected": bool(anti_forensic),
+                        "severity": "MEDIUM",
+                        "pattern": "Repeated SSH Authentication Failures",
+                        "start_utc": cluster[0].timestamp_utc.isoformat(),
+                        "end_utc": cluster[-1].timestamp_utc.isoformat(),
+                        "start_local": cluster[0].timestamp_utc.astimezone(local_tz).isoformat(),
+                        "source_ips": [source_ip],
+                        "host": cluster[0].details.get("host"),
+                        "failed_attempts": len(cluster),
+                        "event_ids": event_ids,
                         "description": (
-                            f"Detected {len(failed_ssh)} failed SSH logins (IPs: {', '.join(ips) or 'unknown'}), "
-                            f"followed by SSH login success, privileged sudo archiving/transfer, "
-                            f"and trace clearing ({'history -c / rm -rf' if anti_forensic else 'none'})."
+                            f"Observed {len(cluster)} failed SSH authentication attempts from "
+                            f"{source_ip} on {host} within 15 minutes; no matching successful login "
+                            "was correlated."
                         ),
                     }
                 )
+                break
 
-        if any(s["severity"] == "CRITICAL" for s in sequences):
-            risk_level = "CRITICAL"
-        elif sequences or (off_hours_events and sensitive_events):
-            risk_level = "HIGH"
-        elif off_hours_events or sensitive_events:
+        severity_rank = {"LOW": 0, "MEDIUM": 1, "HIGH": 2, "CRITICAL": 3}
+        risk_level = max(
+            (sequence["severity"] for sequence in sequences),
+            key=severity_rank.__getitem__,
+            default="LOW",
+        )
+        if off_hours_sensitive_events_count and severity_rank[risk_level] < severity_rank["MEDIUM"]:
             risk_level = "MEDIUM"
-        else:
-            risk_level = "LOW"
 
         return {
             "overall_risk_level": risk_level,
@@ -543,6 +731,7 @@ class ForensicToolkit:
             "total_events_analyzed": len(events),
             "off_hours_events_count": len(off_hours_events),
             "sensitive_tool_events_count": len(sensitive_events),
+            "off_hours_sensitive_events_count": off_hours_sensitive_events_count,
             "detected_attack_sequences": sequences,
             "off_hours_highlights": off_hours_events[:30],
             "sensitive_tool_highlights": sensitive_events[:30],
