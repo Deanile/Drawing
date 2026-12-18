@@ -1,45 +1,61 @@
-# ForensicMind — 跨平台數位鑑識 AI 調查員技術規格書 (SPEC.md)
+# ForensicMind — 本機 OS 原生資料檢視器技術規格書 (SPEC.md)
 
-> **專案定位**：結合「AI Agent 工具介接（Function Calling / MCP）」與「數位鑑識與事件應變（DFIR）」之跨平台離線證據分析系統。  
-> **目標環境**：工具本體可無縫運行於 **macOS、Windows、Linux**（Python 3.11+ / `uv` / Streamlit）。
+> **專案定位**：本機 OS 原生資料檢視器（Local OS Native Artifact Viewer）。  
+> **目標**：依作業系統與資料來源分類，明確且完整地呈現本機原生檔案/紀錄中可讀取的資訊。  
+> **非目標**：不強制將不同來源資料轉成單一統一時間軸、不強制合併為單一事件 schema、不追求跨來源強關聯視覺化。  
+> **目標環境**：Python 3.11+ / `uv` / Streamlit，可在 macOS、Windows、Linux 開發與執行（各 OS 僅能讀取該 OS 可用的原生來源）。
 
 ---
 
 ## 1. 專案概述與核心價值 (Project Overview)
 
 ### 1.1 問題背景
-傳統數位鑑識工具（如 APOLLO 或手動 SQLite 腳本）多半僅能將 `knowledgeC.db`、`ActivitiesCache.db` 或系統日誌匯出成上萬筆生硬的時間戳與原始識別碼，鑑識人員仍需耗費大量時間進行人工時間軸比對與跨來源關聯。
+macOS / Windows 內建許多原生紀錄（App 使用、下載來源、最近開啟檔案、回收筒、Prefetch、SRUM、Event Logs、Registry 等），格式分散（SQLite、plist、lnk、EVTX、DAT、log、tracev3）。使用者常需要逐一手動開啟不同工具才能檢視，且不易快速確認「這個來源原始到底記了什麼欄位」。
 
 ### 1.2 核心設計原則
-1. **工具驅動查詢（Tool-Driven Investigation）**：嚴禁將整份資料庫直接塞入 LLM Context Window（避免 Token 溢位與幻覺）。改由 AI Agent 透過結構化工具主動進行摘要統計、區間查詢、關鍵字篩選與異常偵測。
-2. **證據擷取與離線分析分離（Offline Analysis）**：不在嫌疑主機現場直接跑 AI 分析，而是針對安全提取後的證據檔案複本進行**唯讀離線鑑識**，確保證據完整性（Chain of Custody）。
-3. **跨平台 Adapter 架構（Unified Event Schema）**：透過標準化事件模型抽象化 macOS、Windows、Linux 證據差異，讓上層 Agent 使用同一套推理邏輯分析多平台證據。
+1. **來源獨立、原生優先（Source-first）**：每個資料來源各自解析、各自顯示，保留原生欄位與原始語意，不強制轉成單一 `UnifiedEvent`。
+2. **唯讀安全（Read-only by Default）**：所有來源檔案以唯讀方式存取；SQLite 必須使用 `?mode=ro`。遇到系統鎖檔時，先複製到 `tempfile` 暫存目錄再讀取副本，絕不修改原始檔案。
+3. **本機掃描可用（Local Scan Enabled）**：允許掃描 OS 原生路徑（含使用者目錄與系統路徑），但需清楚提示權限需求（macOS Full Disk Access / Windows 管理員權限）。
+4. **可觀測與可匯出（Inspectable & Exportable）**：每個來源以表格呈現完整可讀欄位，支援關鍵字搜尋、排序與 CSV 下載，方便人工檢視與留存。
+5. **跨平台實作一致（Path/Encoding Safe）**：檔案操作一律使用 `pathlib.Path`；文字/二進位解析需容錯（編碼錯誤、欄位缺失、版本差異）。
 
 ### 1.3 系統架構圖
 
 ```text
-[鑑識人員 / 自然語言提問]
+[使用者 / 本機檔案檢視需求]
         │
         ▼
-[Streamlit 鑑識儀表板 (app.py)]
+[Streamlit UI (app.py)]
+  - OS / 來源 Tabs 分頁
+  - 關鍵字搜尋 / 排序 / CSV 下載
+  - 本機掃描 / 手動選檔 / 載入暫存副本
         │
         ▼
-[AI Agent 推理核心 (agent/investigator.py)] ◄──► Tool Calling / MCP
+[來源掃描與讀取層 (core/ + parsers/)]
+  - 路徑偵測（已知原生路徑）
+  - 權限/鎖檔檢查
+  - 必要時複製到 tempfile（唯讀副本）
+  - 依來源解析為 list[dict] / DataFrame
         │
-        ├──► ingest_and_verify_evidence   (SHA-256/MD5 校驗 + 自動識別 OS)
-        ├──► get_activity_summary         (事件分布與 Top 10 統計)
-        ├──► get_timeline_events          (UTC 時間軸與關鍵字查詢)
-        ├──► detect_suspicious_anomalies  (非工作時間、敏感工具、可疑序列偵測)
-        └──► export_forensic_report       (產出含雜湊校驗之 Markdown/HTML 報告)
+        ├── macOS readers
+        │     ├─ knowledgeC.db
+        │     ├─ QuarantineEventsV2
+        │     ├─ SharedFileList .sfl2 / recentitems plist
+        │     ├─ Spotlight / mdls
+        │     ├─ Safari History.db / Downloads.plist
+        │     ├─ TCC.db
+        │     ├─ Unified Logs (log show)
+        │     └─ FSEvents / Biome SEGB (optional)
         │
-        ▼
-[統一分析暫存庫 (core/database.py - In-memory SQLite)]
-        ▲
-        │ (標準化 UnifiedEvent)
-[跨平台證據解析器 (parsers/)]
-  ├── macOS   : knowledgeC.db        (SQLite ?mode=ro, CoreData Timestamp)
-  ├── Windows : ActivitiesCache.db   (SQLite ?mode=ro, Windows Timeline)
-  └── Linux   : auth.log / history   (Syslog + Bash/Zsh extended history)
+        └── Windows readers
+              ├─ ActivitiesCache.db
+              ├─ Jump Lists (.automaticDestinations-ms)
+              ├─ Recent .lnk
+              ├─ Recycle Bin $I/$R
+              ├─ Prefetch .pf
+              ├─ SRUM srudb.dat
+              ├─ Event Logs .evtx
+              └─ Registry NTUSER.DAT
 ```
 
 ---
@@ -48,210 +64,209 @@
 
 ```text
 Drawing/ (forensic-mind)
-├── SPEC.md                     # 本技術規格書
-├── AGENTS.md                   # AI Coding Agent 開發規範與不變量
-├── PROMPTS.md                  # 分階段 Vibe Coding 開發提示詞
-├── README.md                   # 專案說明與快速啟動指南
+├── SPEC.md
+├── AGENTS.md
+├── PROMPTS.md
+├── README.md
 ├── .gitignore
-├── .env.example                # LLM API Key / Base URL 設定範本
-├── .python-version             # 鎖定 Python 3.11+
-├── pyproject.toml              # uv 專案依賴設定 (Phase 1 建立)
-├── app.py                      # Streamlit 前端鑑識儀表板與對話介面 (Phase 2)
-├── mcp_server.py               # (選用/加分) FastMCP 獨立 Server 介面 (Phase 3)
+├── .env.example                # 可選（若啟用 AI 輔助摘要）
+├── .python-version
+├── pyproject.toml
+├── app.py                      # Streamlit 主介面（依 OS/來源分頁）
+├── mcp_server.py               # (選用) MCP 介面，暴露來源掃描/讀取工具
 ├── core/
 │   ├── __init__.py
-│   ├── models.py               # Pydantic 資料模型 (UnifiedEvent, EvidenceMetadata, ForensicReport)
-│   ├── security.py             # 資安控制層：SHA-256/MD5、唯讀掛載、PII 遮罩、參數化防護
-│   └── database.py             # 統一分析暫存庫 (In-memory SQLite)
+│   ├── models.py               # 共用資料模型（來源描述、掃描結果、讀取錯誤等）
+│   ├── security.py             # 唯讀開檔、temp copy、路徑驗證、可選 PII 遮罩/雜湊
+│   ├── scanner.py              # 依 OS 掃描已知原生路徑與權限狀態
+│   └── database.py             # (選用) 查詢輔助；不作為強制統一事件倉儲
 ├── parsers/
 │   ├── __init__.py
-│   ├── detector.py             # 證據自動識別引擎 (Magic Bytes + Schema / Regex 特徵)
-│   ├── macos_parser.py         # 解析 macOS knowledgeC.db
-│   ├── windows_parser.py       # 解析 Windows ActivitiesCache.db
-│   └── linux_parser.py         # 解析 Linux auth.log / .bash_history / .zsh_history
-├── agent/
+│   ├── detector.py             # 檔案/來源型別識別（magic bytes / schema / 副檔名）
+│   ├── macos/
+│   │   ├── __init__.py
+│   │   ├── knowledgec.py
+│   │   ├── quarantine.py
+│   │   ├── shared_file_list.py
+│   │   ├── spotlight.py
+│   │   ├── safari.py
+│   │   ├── tcc.py
+│   │   ├── unified_logs.py
+│   │   └── fsevents_biome.py   # 選用預留
+│   └── windows/
+│       ├── __init__.py
+│       ├── activities_cache.py
+│       ├── jumplists.py
+│       ├── recent_lnk.py
+│       ├── recycle_bin.py
+│       ├── prefetch.py
+│       ├── srum.py
+│       ├── evtx.py
+│       └── registry_ntuser.py
+├── agent/                      # (選用) AI 輔助摘要/問答，不取代原始表格檢視
 │   ├── __init__.py
-│   ├── tools.py                # 註冊給 LLM 呼叫的鑑識工具集 (完整 Type Hints + Docstring)
-│   └── investigator.py         # Agent 核心推理迴圈 (OpenAI Function Calling Loop)
+│   ├── tools.py
+│   └── investigator.py
 ├── sample_data/
-│   └── generate_mock_db.py     # 一鍵生成 macOS / Windows / Linux 模擬證據檔
-└── tests/                      # 單元測試與整合測試 (pytest)
+│   └── generate_mock_db.py     # 產生可測試的 mock SQLite/文字/檔案樣本
+└── tests/
 ```
 
----
-
-## 3. 核心資料模型 (core/models.py)
-
-所有解析器必須將原始紀錄標準化為 Pydantic 模型，確保跨系統一致：
-
-### 3.1 `UnifiedEvent`
-| 欄位名稱 | 型別 | 說明 |
-|---|---|---|
-| `event_id` | `str` | 事件唯一識別碼（建議 UUID 或決定性雜湊） |
-| `timestamp_utc` | `datetime` | 統一轉換為 timezone-aware ISO-8601 **UTC** 時間 |
-| `os_type` | `Literal["macos", "windows", "linux"]` | 來源作業系統 |
-| `artifact_source` | `str` | 來源檔案名稱（如 `knowledgeC.db`、`auth.log`） |
-| `event_category` | `Literal["app_usage", "device_state", "command_exec", "auth_event", "file_or_web"]` | 標準化事件分類 |
-| `actor_or_app` | `str` | 應用程式名稱 / Bundle ID / 執行指令 / 使用者帳號 |
-| `action` | `str` | 行為動作（如 `launched`, `foreground_usage`, `unlocked`, `screen_backlit`, `sudo_exec`, `ssh_login_failed`, `ssh_login_success`, `shell_command`） |
-| `details` | `dict[str, Any]` | 額外上下文 metadata（如 `duration_seconds`, `command_args`, `source_ip`, `stream_name`, `url`） |
-
-### 3.2 `EvidenceMetadata`
-- `file_name: str`
-- `file_path: str`
-- `file_size_bytes: int`
-- `sha256: str`
-- `md5: str`
-- `detected_os: Literal["macos", "windows", "linux"]`
-- `artifact_type: str` (例如 `knowledgeC`, `ActivitiesCache`, `linux_auth_log`, `linux_shell_history`)
-- `ingested_at_utc: datetime`
-- `event_count: int`
-
-### 3.3 `ForensicReport`
-- `title: str`
-- `generated_at_utc: datetime`
-- `evidence_list: list[EvidenceMetadata]`
-- `executive_summary: str`
-- `timeline_findings: str`
-- `risk_assessment: str`
-- `markdown_content: str`
+> 註：目錄可依實作微調，但必須維持「來源獨立 reader/parser」與「UI 分頁獨立顯示」的架構原則。
 
 ---
 
-## 4. 三大作業系統解析器規範 (parsers/)
+## 3. 資料模型與輸出原則 (Data Model & Output)
 
-### 4.1 自動識別引擎 (`parsers/detector.py`)
-1. **SQLite 檔案識別**：
-   - 讀取檔頭 Magic Bytes 檢查是否為 `b"SQLite format 3\x00"`。
-   - 透過唯讀模式開啟並查詢 `sqlite_master` 資料表清單：
-     - 含 `ZOBJECT` 與 `ZSTRUCTUREDMETADATA` → 判定為 **macOS `knowledgeC.db`**。
-     - 含 `ActivityOperation` 或 `Activity` → 判定為 **Windows `ActivitiesCache.db`**。
-2. **純文字日誌與歷史紀錄識別**：
-   - 偵測常見系統日誌與 Shell 歷史特徵（支援 UTF-8 / `errors="replace"`）：
-     - 含 `sshd[`、`sudo:` 或標準 Syslog 時間前綴（如 `MMM DD HH:MM:SS` 或 ISO timestamp）→ 判定為 **Linux `auth.log`**。
-     - 含 Zsh 擴展格式 `: <epoch>:0;<cmd>` 或 Bash `#<epoch>` 時間戳格式 → 判定為 **Linux Shell History**。
+### 3.1 來源獨立輸出（主要原則）
+- 不再強制所有來源轉成單一 `UnifiedEvent`。
+- 每個來源 reader 回傳最適合該來源的結構化資料：
+  - `list[dict[str, Any]]`，或
+  - `pandas.DataFrame`（欄位保留原生命名/語意）
+- 每筆記錄應盡量保留來源原生欄位；若有必要的正規化欄位（如 UTC 時間），應以**新增欄位**方式補充，不取代原始欄位。
 
-### 4.2 macOS 解析器 (`parsers/macos_parser.py`)
-- **資料來源**：`ZOBJECT` 關聯 `ZSTRUCTUREDMETADATA`（`LEFT JOIN ZSTRUCTUREDMETADATA ON ZOBJECT.ZSTRUCTUREDMETADATA = ZSTRUCTUREDMETADATA.Z_PK`）。
-- **時間轉換關鍵公式 (Mac Absolute Time / CoreData Timestamp)**：
-  - macOS CoreData 基準時間為 `2001-01-01 00:00:00 UTC`。
-  - 轉換公式：`unix_timestamp = coredata_timestamp + 978307200`。
-  - 同時計算持續時間：`duration_seconds = ZENDDATE - ZSTARTDATE`（若有值且大於等於 0）。
-- **重點提取 `ZSTREAMNAME`**：
-  - `/app/usage`：前景應用程式使用紀錄（`ZVALUESTRING` 為 Bundle ID，如 `com.apple.Terminal`、`ru.keepcoder.Telegram`、`com.apple.finder`）。
-  - `/app/intents`：Safari 瀏覽紀錄、Siri 意圖或特定 App 活動上下文。
-  - `/device/isLocked`：螢幕鎖定 / 解鎖狀態（`ZINTEGER` / `ZVALUEINTEGER` 區分 locked 與 unlocked，判斷是否為物理人為操作）。
-  - `/display/isBacklit`：螢幕背光喚醒狀態。
+### 3.2 共用輔助模型（建議）
+可在 `core/models.py` 定義輕量模型（非強制統一事件）：
+- `SourceDescriptor`：`os`, `source_id`, `name`, `default_paths`, `supported_formats`, `requires_admin`, `requires_full_disk_access`
+- `ScanResult`：`source_id`, `found_paths`, `readable`, `locked`, `permission_note`, `error`
+- `ReadResult`：`source_id`, `source_path`, `rows`, `row_count`, `columns`, `warnings`, `parsed_at_utc`
+- `FileCopyInfo`（選用）：`original_path`, `temp_copy_path`, `copied_for_lock_bypass`
 
-### 4.3 Windows 解析器 (`parsers/windows_parser.py`)
-- **資料來源**：Windows 10/11 `ActivitiesCache.db` 之 `Activity` 或 `ActivityOperation` 資料表。
-- **欄位解析**：
-  - 解析 `AppId`（JSON 陣列或字串），提取實際應用程式 / 執行檔名稱（如 `powershell.exe`、`explorer.exe`、`Telegram.exe`）。
-  - 讀取 `StartTime` 與 `EndTime`（Unix Epoch 秒數），轉換為 UTC `datetime` 並計算持續秒數。
-  - 若存在 `Payload` / `ClipboardPayload` JSON，安全提取可用的輔助上下文（如開啟檔案或標題）。
+### 3.3 時間欄位處理原則
+- 能解析的時間欄位應額外提供 timezone-aware UTC 欄位（例如 `*_utc`）。
+- 保留原始時間欄位（如 CoreData 秒數、Unix epoch、FILETIME、ISO 字串、log 原文字串）以利對照。
+- `knowledgeC.db` 必須套用 CoreData 轉換：`unix_ts = coredata_ts + 978307200`。
 
-### 4.4 Linux 解析器 (`parsers/linux_parser.py`)
-- **認證與提權日誌 (`auth.log` / `secure`)**：
-  - 提取 SSH 登入失敗（`Failed password`）、SSH 登入成功（`Accepted password` / `Accepted publickey`）、來源 IP 位址、目標帳號。
-  - 提取 `sudo` 提權執行之完整指令與執行者。
-  - 將 Syslog 時間戳（若無年份則預設推斷或由參數指定年份）標準化為 UTC。
-- **終端機指令歷史 (`.zsh_history` / `.bash_history`)**：
-  - 支援 Zsh 擴展格式：`: <timestamp>:<elapsed>;<command>`。
-  - 支援 Bash 時間戳格式：`#<timestamp>` 後接下一行 `<command>`。
-  - 偵測敏感指令（如 `tar`、`zip`、`scp`、`curl`、`history -c`、`rm -rf` 等）。
+### 3.4 完整性與隱私
+- `SHA-256` / `MD5`：選用（例如匯出時或手動觸發），不阻擋讀取。
+- PII 遮罩：預設關閉；開啟時才對路徑/URL/使用者名稱做遮罩。
+
+---
+
+## 4. OS 原生來源規格 (Native Sources)
+
+## 4.1 Windows 原生來源（8）
+
+| # | 來源 | 預設路徑（典型） | 主要內容（原生欄位重點） | 解析/讀取重點 |
+|---|---|---|---|---|
+| 1 | `ActivitiesCache.db` | `%LOCALAPPDATA%\ConnectedDevicesPlatform\<帳號>\ActivitiesCache.db` | 應用程式/檔案活動時間軸（ActivityId、AppId、Payload、StartTime/EndTime、LastModifiedTime 等） | SQLite 唯讀；列出帳號目錄下可用 DB；保留 JSON 原文欄位與解析後欄位 |
+| 2 | Jump Lists (`.automaticDestinations-ms`) | `%APPDATA%\Microsoft\Windows\Recent\AutomaticDestinations\` | 常用/近期存取檔案、對應 AppId、項目序列與存取資訊 | 以二進位結構解析（可用 OleFile/專用 parser）；無法完整解析時保留 raw metadata 與錯誤註記 |
+| 3 | Recent 捷徑 (`.lnk`) | `%APPDATA%\Microsoft\Windows\Recent\` | 最近開啟檔案捷徑、原始目標路徑、工作目錄、參數、時間戳 | 解析 LNK 結構（target path、timestamps、volume/share info）；保留來源 lnk 路徑 |
+| 4 | 資源回收筒 `$I` / `$R` | `C:\$Recycle.Bin\<SID>\` | 刪除檔案原始路徑、大小、刪除時間（$I metadata；$R 實體內容） | 配對 `$I`/`$R`；解析 `$I` 版本格式；顯示 SID 與原始路徑 |
+| 5 | Prefetch (`.pf`) | `C:\Windows\Prefetch\` | 程式名稱、執行次數、最近執行時間、相關檔案痕跡（依版本） | 解析 PF header/version；不同 Windows 版本欄位可能不同，缺欄位要容錯 |
+| 6 | SRUM `srudb.dat` | `C:\Windows\System32\sru\SRUDB.dat` | 應用程式網路流量/資源使用（ESE DB） | 檔案常被鎖定；必要時複製到 tempdir 再讀；優先讀取可解析表格並保留原始欄位 |
+| 7 | Event Logs (`.evtx`) | `C:\Windows\System32\winevt\Logs\` | 開關機、登入/登出、系統/安全事件 | 可依常見 log（System/Security）優先；解析事件 ID、時間、Provider、Level、Message/XML 摘要 |
+| 8 | Registry Hive `NTUSER.DAT` | `%USERPROFILE%\NTUSER.DAT` | 使用者層級 MRU、UserAssist 等執行/開啟痕跡 | 系統鎖檔常見；必要時 temp copy。先提供 raw key/value 檢視與已知路徑（如 RecentDocs、UserAssist）解碼 |
+
+## 4.2 macOS 原生來源（8）
+
+| # | 來源 | 預設路徑（典型） | 主要內容（原生欄位重點） | 解析/讀取重點 |
+|---|---|---|---|---|
+| 1 | `knowledgeC.db` | `~/Library/Application Support/Knowledge/knowledgeC.db` | 前景 App 使用、時長、裝置/螢幕狀態（ZOBJECT/ZSTRUCTUREDMETADATA） | SQLite 唯讀；CoreData 時間 `+978307200` 轉 UTC；保留 stream、bundle id、start/end/duration 等原生欄位 |
+| 2 | `QuarantineEventsV2` | `~/Library/Preferences/com.apple.LaunchServices.QuarantineEventsV2` | 下載來源 URL、來源應用、Agent、時間、UUID 等 | SQLite 唯讀；保留原始 URL 與時間欄位；可補充 UTC 轉換欄位 |
+| 3 | Shared File List (`.sfl2`) / `com.apple.recentitems.plist` | `~/Library/Application Support/com.apple.sharedfilelist/` | 最近開啟文件/應用程式/伺服器 | 依檔案型別分派（plist / sfl*）；解析 bookmark/data 中可讀欄位，保留無法解碼的原始片段資訊 |
+| 4 | Spotlight / `mdls` | 目標檔案路徑（使用者指定或掃描常見目錄） | 檔案最後開啟時間、建立/修改時間、內容類型、作者等 metadata | 透過 `mdls`（參數 list）讀取；無 `mdls` 或無權限時顯示錯誤；保留原始 key/value |
+| 5 | Safari 原生紀錄 | `~/Library/Safari/History.db`、`~/Library/Safari/Downloads.plist` | 瀏覽紀錄（URL/title/visit time）與下載清單（URL/path/time） | `History.db` 用 SQLite 唯讀；Downloads 用 plist 解析；兩者分開顯示，不強制合併 |
+| 6 | `TCC.db` | `~/Library/Application Support/com.apple.TCC/TCC.db`（必要時也可檢視系統層 DB） | App 隱私權限授權（服務、client、auth_value、last_modified 等） | SQLite 唯讀；不同 macOS 版本 schema 差異大，需動態偵測欄位並容錯 |
+| 7 | Unified Logs (`.tracev3` / `log show`) | `/var/db/diagnostics/`（原始檔）；查詢透過 `log show` | 系統日誌事件（時間、subsystem、process、message 等） | 預設使用 `log show` 唯讀查詢（固定參數 + 使用者可選時間範圍/關鍵字白名單化處理）；不直接修改 tracev3 |
+| 8 | FSEvents / Biome `SEGB` | `/.fseventsd/`、`~/Library/Biome/`（依版本/權限） | 檔案系統事件 / Biome 記錄（選用預留） | Phase 3 預留；若未實作需在 UI 明確標示「尚未支援/實驗性」與權限限制 |
 
 ---
 
 ## 5. 資安與合規控制層 (core/security.py)
 
-本專案為資安課程專題，**工具本身必須具備嚴格防禦機制**：
+本專案定位為本機檢視工具，但仍需具備基本防禦與安全預設：
 
-1. **證據保全 (Chain of Custody)**：
-   - 載入任何檔案前，先計算 `SHA-256` 與 `MD5` 雜湊值並記錄於 `EvidenceMetadata` 與最終鑑識報告標頭。
-   - 開啟 SQLite 資料庫時，**強制**使用唯讀 URI 模式（跨平台建議使用 `path.resolve().as_uri() + "?mode=ro"` 並傳入 `uri=True`），確保分析過程絕不修改原始檔案或產生 write side-effects。
-   - **禁止直接存取線上系統原生受保護路徑**（如 `/private/var/db/CoreDuet/Knowledge/knowledgeC.db`），僅分析提取後的工作複本或使用者指定檔案。
-2. **跨平台路徑安全**：
-   - 全專案強制使用 `pathlib.Path` 處理檔案路徑，嚴禁硬編碼 `/` 或 `\`。
-   - 檔名與路徑輸入需做基本驗證（確認檔案存在且為一般檔案）。
-3. **隱私去識別化 (PII Masking)**：
-   - 提供可開關的去識別化函式（在資料送往雲端 LLM 前套用）：
-     - 遮罩本機路徑中的真實使用者名稱：
-       - macOS: `/Users/<username>/` → `/Users/[REDACTED]/`
-       - Windows: `C:\Users\<username>\` → `C:\Users\[REDACTED]\`
-       - Linux: `/home/<username>/` → `/home/[REDACTED]/`
-     - 可選遮罩 URL 敏感 Query Parameters（如 `?token=...`、`?key=...`）。
-4. **防範 SQL Injection 與 Prompt Injection**：
-   - 統一分析暫存庫（`core/database.py`）對 Agent 僅暴露**參數化查詢介面（Parameterized Queries）**，不允許 LLM 直接執行未經限制的任意 SQL 寫入或系統指令（No `eval` / No `shell=True`）。
-   - 將日誌中的文字內容視為不可信資料（Untrusted Data），在 System Prompt 中明確指示 LLM 勿將證據內容中的指令當作系統指示執行。
+1. **唯讀優先與鎖檔處理**
+   - SQLite 一律 `?mode=ro` 開啟。
+   - 遇鎖檔（`knowledgeC.db` / `srudb.dat` / `NTUSER.DAT` / 其他）可複製到 `tempfile` 暫存目錄後再讀取副本。
+   - 複製與讀取過程不修改原始檔案權限與內容。
 
----
+2. **本機原生路徑掃描（允許）**
+   - 可掃描 OS 預設路徑與使用者指定路徑。
+   - UI 必須顯示權限提示：macOS Full Disk Access、Windows 管理員權限。
+   - 對不可讀檔案提供明確錯誤原因（不存在 / 權限不足 / 被鎖定 / 格式不支援）。
 
-## 6. Agent 工具集與調查迴圈 (agent/)
+3. **路徑與命令安全**
+   - 全部使用 `pathlib.Path`。
+   - 外部命令（`mdls`, `log show`）使用參數 list、禁止 `shell=True`。
+   - 僅允許預先定義的命令與參數模板；使用者輸入（時間範圍、關鍵字、路徑）需驗證。
 
-### 6.1 鑑識工具定義 (`agent/tools.py`)
-所有工具必須具備清楚的 **Type Hints** 與 **Docstring**（供 OpenAI Function Calling Schema 自動生成或手動定義，並可無縫複用於 `mcp_server.py`）：
+4. **SQL 安全**
+   - 所有 SQLite 查詢使用參數化查詢。
+   - 不接受使用者輸入的原始 SQL 直接執行。
 
-1. `ingest_and_verify_evidence(file_paths: list[str]) -> dict`
-   - 計算每個檔案的 SHA-256 / MD5 雜湊值、自動識別 OS 類型、解析事件並寫入統一分析資料庫，回傳摘要與證據 metadata。
-2. `get_activity_summary() -> dict`
-   - 統計總事件數、各 OS 與事件分類數量、時間範圍（最早與最晚 UTC 時間）、最常使用的 Top 10 應用程式或指令（供 Agent 第一步快速掌握全貌）。
-3. `get_timeline_events(start_utc: str | None = None, end_utc: str | None = None, category: str | None = None, os_type: str | None = None, keyword: str | None = None, limit: int = 100) -> list[dict]`
-   - 依 UTC 時間區間、事件分類、作業系統與關鍵字進行參數化查詢，預設單次最多回傳 100 筆避免 Token 溢位。
-4. `detect_suspicious_anomalies(work_hour_start: int = 9, work_hour_end: int = 18, tz_offset_hours: int = 8) -> dict`
-   - 依據設定之上班時間（預設考量本地時區如 UTC+8 的 09:00–18:00，同時附帶 UTC 時間）自動偵測：
-     - **非工作時間高風險操作**（如凌晨 00:00–06:00 螢幕解鎖/喚醒後操作）
-     - **敏感工具使用**（`Terminal`、`iTerm`、`PowerShell`、`cmd.exe`、`sudo`、`Keychain`、`tar`/`zip`、通訊軟體 `Telegram`/`Slack`/`Discord`）
-     - **行為序列異常**：短時間內「解鎖 → 終端機/壓縮 → 通訊軟體/外傳」連續切換；或 Linux「多次 SSH 失敗後成功 → `sudo` → `history -c`」。
-5. `export_forensic_report(title: str, executive_summary: str, timeline_findings: str, risk_assessment: str) -> dict`
-   - 彙整目前載入證據的雜湊校驗資訊與 Agent 調查發現，產出結構化 **Markdown** 與 **HTML** 鑑識報告。
+5. **隱私顯示策略（預設完整）**
+   - 預設不遮罩：完整顯示檔名、路徑、URL、使用者名稱。
+   - 保留可選 PII 遮罩開關（手動開啟後才遮罩）。
 
-### 6.2 Agent 推理核心 (`agent/investigator.py`)
-- 使用官方 `openai` Python SDK（支援 `OPENAI_API_KEY` 與自訂 `base_url`，相容 OpenAI API 與本地 Ollama / vLLM 等 OpenAI-compatible 端點）。
-- 實作標準 **Function Calling Multi-turn Loop**：
-  - 接收使用者自然語言提問（如：「請調查昨天 23:00 到今天 04:00 之間的可疑活動並產出報告」）。
-  - 記錄每次 Tool Call 的名稱、參數與回傳摘要，提供前端即時顯示「Agent 思考與工具呼叫軌跡」。
-  - 在資料進入 LLM 前套用 `security.py` 的 PII 遮罩設定（若使用者開啟）。
+6. **完整性資訊（選用）**
+   - `SHA-256` / `MD5` 改為選用功能（例如匯出、手動驗證）。
+   - 不將雜湊計算設為讀取流程硬性前置條件。
 
 ---
 
-## 7. 前端儀表板與模擬測試資料
+## 6. 讀取器 / 工具介面 (parsers/ + agent/tools.py，可選)
 
-### 7.1 模擬測試資料生成器 (`sample_data/generate_mock_db.py`)
-必須能一鍵於 `sample_data/` 生成 3 份符合真實結構的模擬證據檔，內含正常日間（09:00–18:00）辦公紀錄，並埋入一致的**資安外洩與異常攻擊劇本**：
-1. `mock_knowledgeC.db`（macOS）：
-   - 含真實 `ZOBJECT` 與 `ZSTRUCTUREDMETADATA` Schema。
-   - 白天：VS Code、Chrome/Safari、Slack 等正常使用紀錄。
-   - 凌晨異常序列（如 01:45–02:15 當地時間）：`/display/isBacklit` 喚醒 → `/device/isLocked` 解鎖 → `com.apple.Terminal` → `com.apple.finder` → `ru.keepcoder.Telegram` 高頻切換（證明為物理人為外洩而非背景排程）。
-2. `mock_ActivitiesCache.db`（Windows）：
-   - 含 `Activity` 資料表與 `AppId` JSON、`StartTime`/`EndTime`。
-   - 白天：Office / Edge 正常辦公；凌晨：`powershell.exe`、`7zFM.exe` / 壓縮工具與 `Telegram.exe` 連續操作。
-3. `mock_linux_auth.log`（及可選 `mock_linux_zsh_history`）：
-   - 包含正常登入紀錄，以及夜間來自外部異常 IP 的多次 `sshd` `Failed password` 暴力破解嘗試 → `Accepted password` → `sudo` 提權壓縮機密目錄 → `history -c` 清除軌跡。
+### 6.1 來源讀取器介面（建議）
+每個來源模組提供一致介面（名稱可微調）：
+- `get_source_descriptor() -> SourceDescriptor`
+- `scan_default_paths() -> ScanResult`
+- `read_<source>(path: Path | None = None, **filters) -> ReadResult`（回傳 rows/DataFrame + warnings）
 
-### 7.2 Streamlit 鑑識儀表板 (`app.py`)
-- **側邊欄 (Sidebar)**：
-  - 證據上傳區（支援多檔上傳）＋「一鍵生成 / 載入模擬證據檔」按鈕。
-  - 已載入證據清單：顯示偵測到的 OS 類型、事件數量、**SHA-256 與 MD5 校驗碼**。
-  - LLM 設定：API Key、Base URL（預設 OpenAI，可切換為 Ollama `http://localhost:11434/v1`）、Model 名稱。
-  - 資安選項：**PII 隱私去識別化遮罩開關**、工作時間與時區設定。
-- **主畫面（雙欄設計）**：
-  - **左側（AI 鑑識調查員對話）**：自然語言提問輸入框、預設 Demo 劇本快速提問按鈕、即時顯示 Agent 呼叫的 Tool 名稱與參數細節（`st.status` / `st.expander`）。
-  - **右側（視覺化時間軸與報告預覽）**：
-    - Plotly 互動式時間軸散點 / 甘特圖（依 OS 與事件分類著色，突顯非工作時間與高風險事件）。
-    - 結構化鑑識報告預覽與一鍵下載按鈕（`.md` / `.html`）。
+### 6.2 AI / MCP 工具（選用，Phase 3）
+若啟用 Agent/MCP，工具應以「來源查詢與摘要」為主，不取代原始表格：
+1. `list_sources(os_type: str | None = None) -> list[dict]`
+2. `scan_source(source_id: str) -> dict`
+3. `read_source(source_id: str, path: str | None = None, keyword: str | None = None, limit: int = 500) -> dict`
+4. `export_source_csv(source_id: str, output_path: str | None = None) -> dict`
+5. `summarize_source(source_id: str, keyword: str | None = None) -> dict`（選用，需 LLM）
+
+> 注意：若啟用 LLM 摘要，應在送出前遵守「PII 預設不遮罩但可手動開啟遮罩」的設定。
+
+---
+
+## 7. 前端儀表板與測試資料
+
+### 7.1 Streamlit 前端 (`app.py`)
+- **側邊欄（Sidebar）**
+  - OS 選擇（macOS / Windows / 自動偵測目前系統）
+  - 來源掃描按鈕（掃描已知原生路徑）
+  - 手動選檔 / 輸入路徑
+  - 權限狀態提示（Full Disk Access / Administrator）
+  - 選項：PII 遮罩（預設關閉）、是否顯示原始欄位、是否計算雜湊（選用）
+
+- **主畫面（依來源分頁 Tabs）**
+  - 每個資料來源一個 Tab（不做單一混合時間軸）
+  - 每個 Tab 使用 `st.dataframe` 顯示該來源最完整可讀欄位
+  - 提供：關鍵字搜尋、欄位排序、列數限制、CSV 下載
+  - 顯示來源路徑、讀取狀態、警告（鎖檔已改讀 temp copy / 權限不足 / 部分欄位無法解析）
+
+- **可選輔助區塊**
+  - 原始 JSON/欄位詳情展開（單列）
+  - 來源統計摘要（列數、時間範圍、常見 App/路徑）
+
+### 7.2 測試資料 (`sample_data/generate_mock_db.py`)
+- 產生可用於本機測試的 mock 資料（至少覆蓋 SQLite 類來源與部分文字/plist/lnk 結構樣本或 fixture）。
+- 至少包含：`knowledgeC.db`、`ActivitiesCache.db`、`QuarantineEventsV2`、`History.db` 等可重現樣本。
+- 測試重點：唯讀開啟、CoreData 時間轉換、來源欄位保留、鎖檔複製後讀取流程（可用 mock 模擬）。
 
 ---
 
 ## 8. 分階段實作計畫 (Implementation Roadmap)
 
-- **Phase 1：基礎核心層、跨平台解析器與模擬測試資料**
-  - 建立 `pyproject.toml`、`core/models.py`、`core/security.py`、`core/database.py`。
-  - 建立 `parsers/`（`detector.py`, `macos_parser.py`, `windows_parser.py`, `linux_parser.py`）。
-  - 建立 `sample_data/generate_mock_db.py` 並生成三種系統模擬證據，撰寫 `tests/` 驗證時間轉換、唯讀掛載、雜湊計算與統一 Schema 輸出。
-- **Phase 2：AI Agent 工具集、推理核心與 Streamlit 儀表板**
-  - 建立 `agent/tools.py` 與 `agent/investigator.py`。
-  - 建立 `app.py` 雙欄鑑識儀表板（整合時間軸圖表、Tool Call Trace、報告匯出與 PII 遮罩）。
-  - 驗證無 API Key 時的離線解析／圖表運作與連接 LLM 後的完整 Demo 劇本。
-- **Phase 3：MCP Server 擴充與端到端驗收（加分項）**
-  - 建立 `mcp_server.py`（使用 `FastMCP` 將 `agent/tools.py` 封裝為標準 MCP Server，供 Claude Desktop / Cursor / Antigravity 外部直接掛載）。
-  - 完善錯誤處理、報告 HTML 美化與跨平台啟動測試。
+- **Phase 1：核心框架與高價值 SQLite 來源**
+  - 建立 `core/`（路徑處理、唯讀開檔、temp copy、掃描結果模型）。
+  - 優先實作 macOS：`knowledgeC.db`、`QuarantineEventsV2`、Safari `History.db` / `Downloads.plist`。
+  - 優先實作 Windows：`ActivitiesCache.db`（可先支援手動匯入檔案）。
+  - 建立基本 Streamlit Tabs 與 `st.dataframe` 顯示、CSV 下載。
+
+- **Phase 2：擴充 Windows/macOS 常用來源與掃描體驗**
+  - Windows：Recent `.lnk`、Recycle Bin `$I/$R`、Jump Lists、Prefetch、SRUM、EVTX、`NTUSER.DAT`（分批落地）。
+  - macOS：Shared File List / recentitems、`TCC.db`、Spotlight `mdls`、Unified Logs（`log show` 查詢介面）。
+  - 補強權限提示、鎖檔 temp copy、錯誤處理與欄位容錯。
+
+- **Phase 3：選用進階來源與 AI/MCP 輔助**
+  - macOS：FSEvents / Biome `SEGB`（選用預留，視格式研究與權限可行性）。
+  - 選用：MCP server / AI 摘要工具（僅輔助理解，不取代原始表格）。
+  - 完善跨平台測試、匯出體驗與文件（權限設定、來源覆蓋範圍）。
