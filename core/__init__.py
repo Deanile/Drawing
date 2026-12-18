@@ -1,27 +1,61 @@
-"""Core models, security controls, and in-memory forensic database."""
+"""Core models, security controls, and optional in-memory forensic database."""
 
 from core.database import ForensicDatabase
-from core.models import EvidenceMetadata, ForensicReport, UnifiedEvent
+from core.models import (
+    EvidenceMetadata,
+    FileCopyInfo,
+    ForensicReport,
+    ReadResult,
+    ScanResult,
+    SourceDescriptor,
+    UnifiedEvent,
+)
 from core.security import (
     COREDATA_EPOCH_OFFSET,
+    DEFAULT_PII_MASKING_ENABLED,
+    FILETIME_EPOCH_DIFF_100NS,
+    apply_pii_mask,
+    cleanup_temp_copy,
     compute_file_hashes,
+    copy_to_temp_readonly,
     coredata_to_utc,
+    filetime_to_utc,
+    get_current_os_type,
+    get_permission_hint,
     mask_pii_data,
     mask_pii_text,
+    open_file_readonly_safe,
     open_sqlite_readonly,
+    open_sqlite_readonly_safe,
+    probe_path_access,
     validate_evidence_path,
 )
 
 __all__ = [
     "COREDATA_EPOCH_OFFSET",
+    "DEFAULT_PII_MASKING_ENABLED",
+    "FILETIME_EPOCH_DIFF_100NS",
     "EvidenceMetadata",
+    "FileCopyInfo",
     "ForensicDatabase",
     "ForensicReport",
+    "ReadResult",
+    "ScanResult",
+    "SourceDescriptor",
     "UnifiedEvent",
+    "apply_pii_mask",
+    "cleanup_temp_copy",
     "compute_file_hashes",
+    "copy_to_temp_readonly",
     "coredata_to_utc",
+    "filetime_to_utc",
+    "get_current_os_type",
+    "get_permission_hint",
     "mask_pii_data",
     "mask_pii_text",
+    "open_file_readonly_safe",
     "open_sqlite_readonly",
+    "open_sqlite_readonly_safe",
+    "probe_path_access",
     "validate_evidence_path",
 ]

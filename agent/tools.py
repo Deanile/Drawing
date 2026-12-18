@@ -10,7 +10,7 @@ from typing import Any
 
 from core.database import ForensicDatabase
 from core.models import EvidenceMetadata, ForensicReport, UnifiedEvent
-from core.security import compute_file_hashes, mask_pii_data
+from core.security import DEFAULT_PII_MASKING_ENABLED, compute_file_hashes, mask_pii_data
 from parsers import parse_evidence_file
 
 _SENSITIVE_KEYWORDS: tuple[str, ...] = (
@@ -282,7 +282,7 @@ class ForensicToolkit:
     def __init__(
         self,
         db: ForensicDatabase | None = None,
-        pii_masking_enabled: bool = True,
+        pii_masking_enabled: bool = DEFAULT_PII_MASKING_ENABLED,
     ) -> None:
         self.db = db or ForensicDatabase()
         self.pii_masking_enabled = pii_masking_enabled

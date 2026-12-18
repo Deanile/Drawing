@@ -1,505 +1,343 @@
-"""ForensicMind — Cross-Platform DFIR AI Investigator Streamlit Dashboard."""
+"""ForensicMind — Local OS Native Artifact Viewer (Streamlit)."""
 
 from __future__ import annotations
 
-import os
+import platform
 import tempfile
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 import pandas as pd
-import plotly.express as px
 import streamlit as st
-from dotenv import load_dotenv
 
-from agent.investigator import ForensicInvestigator, ToolCallRecord
-from agent.tools import ForensicToolkit
-from core.security import mask_pii_data
-from sample_data.generate_mock_db import generate_all_mock_evidence
-
-load_dotenv()
+from core.models import ReadResult, SourceDescriptor
+from core.scanner import (
+    list_native_sources,
+    read_native_source,
+    scan_and_read_local_os,
+)
+from core.security import (
+    DEFAULT_PII_MASKING_ENABLED,
+    apply_pii_mask,
+    compute_file_hashes,
+    get_current_os_type,
+    get_permission_hint,
+)
 
 st.set_page_config(
-    page_title="ForensicMind — Cross-Platform DFIR AI Investigator",
-    page_icon="🕵️",
+    page_title="ForensicMind — 本機 OS 原生資料檢視器",
+    page_icon="🔍",
     layout="wide",
     initial_sidebar_state="expanded",
 )
 
+_OS_DISPLAY_NAMES = {
+    "macos": "macOS (Darwin)",
+    "windows": "Windows",
+    "linux": "Linux",
+}
+
+_STATUS_BADGES = {
+    "ok": "✅ 成功",
+    "empty": "⚪ 空資料",
+    "permission_denied": "🔒 權限不足",
+    "not_found": "➖ 不存在",
+    "missing_dependency": "📦 缺少套件",
+    "unsupported": "🚧 尚未支援",
+    "error": "❌ 解析失敗",
+}
+
 
 def _init_session_state() -> None:
-    if "toolkit" not in st.session_state:
-        st.session_state.toolkit = ForensicToolkit(pii_masking_enabled=True)
+    if "read_results" not in st.session_state:
+        st.session_state.read_results = {}  # dict[str, ReadResult]
+    if "detected_os" not in st.session_state:
+        st.session_state.detected_os = get_current_os_type()
     if "upload_dir" not in st.session_state:
-        st.session_state.upload_dir = tempfile.TemporaryDirectory(prefix="forensicmind_")
-    if "chat_messages" not in st.session_state:
-        st.session_state.chat_messages = []
-    if "investigator" not in st.session_state:
-        st.session_state.investigator = None
-    if "pending_prompt" not in st.session_state:
-        st.session_state.pending_prompt = None
+        st.session_state.upload_dir = tempfile.TemporaryDirectory(prefix="forensicmind_ui_")
 
 
-def _build_offline_report(
-    toolkit: ForensicToolkit,
-    work_start: int,
-    work_end: int,
-    tz_offset: int,
-) -> dict[str, Any]:
-    """Generate a deterministic forensic report without requiring an external LLM API key."""
-    summary = toolkit.get_activity_summary()
-    anomalies = toolkit.detect_suspicious_anomalies(
-        work_hour_start=work_start,
-        work_hour_end=work_end,
-        tz_offset_hours=tz_offset,
-    )
-    sequences = anomalies.get("detected_attack_sequences", [])
-    time_range = summary.get("time_range_utc", {})
-
-    exec_summary = (
-        f"ForensicMind analyzed {summary.get('total_events', 0)} normalized events across "
-        f"{summary.get('evidence_count', 0)} verified offline evidence file(s) "
-        f"(OS coverage: {', '.join(summary.get('events_by_os', {}).keys()) or 'none'}). "
-        f"Automated heuristic correlation identified {anomalies.get('off_hours_events_count', 0)} off-hours events, "
-        f"{anomalies.get('sensitive_tool_events_count', 0)} sensitive tool/command events, and "
-        f"{len(sequences)} multi-stage suspicious attack/exfiltration sequence(s). "
-        f"Overall assessed risk level: {anomalies.get('overall_risk_level', 'LOW')}."
-    )
-
-    timeline_lines = [
-        f"Observation window (UTC): {time_range.get('earliest')} to {time_range.get('latest')}",
-        "",
-    ]
-    for seq in sequences:
-        timeline_lines.append(
-            f"- [{seq['severity']}] {seq['os_type'].upper()} | {seq['start_utc']} -> {seq['end_utc']} | "
-            f"{seq['pattern']}: {seq['description']}"
-        )
-    if not sequences:
-        timeline_lines.append("- No multi-stage off-hours attack sequences flagged under current policy.")
-
-    risk_text = (
-        f"Assessed Risk: {anomalies.get('overall_risk_level', 'LOW')}.\n"
-        "Recommended immediate containment actions:\n"
-        "1. Preserve original evidence images and verify SHA-256/MD5 chain-of-custody logs.\n"
-        "2. Revoke compromised credentials (SSH/deploy accounts) and block suspicious external IPs.\n"
-        "3. Audit endpoint archive staging folders and messaging apps (e.g., Telegram, 7-Zip, PowerShell scripts)."
-    )
-
-    return toolkit.export_forensic_report(
-        title="ForensicMind Automated DFIR Investigation Report",
-        executive_summary=exec_summary,
-        timeline_findings="\n".join(timeline_lines),
-        risk_assessment=risk_text,
-    )
-
-
-def _render_sidebar(toolkit: ForensicToolkit) -> tuple[str, str, str, bool, int, int, int]:
-    with st.sidebar:
-        st.title("🕵️ ForensicMind")
-        st.caption("Cross-Platform DFIR AI Investigator (Read-Only Offline Analysis)")
-
-        st.subheader("1. 證據載入 (Evidence Ingestion)")
-        uploaded_files = st.file_uploader(
-            "上傳離線證據檔 (knowledgeC.db / ActivitiesCache.db / auth.log / history)",
-            accept_multiple_files=True,
-        )
-        if uploaded_files and st.button("📥 驗證雜湊並載入上傳檔案", width="stretch"):
-            temp_dir = Path(st.session_state.upload_dir.name)
-            saved_paths: list[str] = []
-            for uf in uploaded_files:
-                safe_name = Path(uf.name).name
-                dest = temp_dir / safe_name
-                dest.write_bytes(uf.getvalue())
-                saved_paths.append(str(dest))
-            result = toolkit.ingest_and_verify_evidence(saved_paths)
-            st.success(
-                f"已載入 {result['ingested_count']} 份證據，共 {result['total_events_ingested']} 筆標準化事件。"
-            )
-            if result["errors"]:
-                for err in result["errors"]:
-                    st.error(f"{err['file_path']}: {err['error']}")
-
-        if st.button("⚡ 一鍵生成並載入模擬證據檔", width="stretch", type="primary"):
-            generated = generate_all_mock_evidence()
-            paths = [str(p) for p in generated.values()]
-            result = toolkit.ingest_and_verify_evidence(paths)
-            st.success(
-                f"已生成並載入 {result['ingested_count']} 份跨平台模擬證據（共 {result['total_events_ingested']} 筆事件）！"
-            )
-
-        evidence_list = toolkit.db.list_evidence()
-        if evidence_list:
-            st.markdown("### 已載入證據與雜湊校驗")
-            for ev in evidence_list:
-                with st.expander(f"📄 {ev.file_name} ({ev.detected_os.upper()} · {ev.event_count} 筆)"):
-                    st.caption(f"Artifact Type: `{ev.artifact_type}` | Size: {ev.file_size_bytes:,} B")
-                    st.code(f"SHA-256: {ev.sha256}\nMD5:     {ev.md5}", language="text")
-
-        st.divider()
-        st.subheader("2. LLM 推理引擎設定")
-        provider_preset = st.selectbox(
-            "Endpoint 預設",
-            ["OpenAI Cloud", "Local Ollama (http://localhost:11434/v1)", "Custom"],
-            index=0,
-        )
-        default_base = os.getenv("OPENAI_BASE_URL", "")
-        if provider_preset == "Local Ollama (http://localhost:11434/v1)":
-            default_base = "http://localhost:11434/v1"
-
-        api_key = st.text_input(
-            "API Key",
-            value=os.getenv("OPENAI_API_KEY", ""),
-            type="password",
-            help="使用本地 Ollama 時可填入任意字串（如 ollama）。未填寫仍可使用離線時間軸與異常偵測。",
-        )
-        base_url = st.text_input(
-            "Base URL (選用)",
-            value=default_base,
-            placeholder="https://api.openai.com/v1",
-        )
-        model_name = st.text_input(
-            "Model 名稱",
-            value=os.getenv("OPENAI_MODEL", "gpt-4o-mini"),
-            placeholder="gpt-4o-mini / qwen2.5:14b",
-        )
-
-        st.divider()
-        st.subheader("3. 資安與工作時間政策")
-        pii_masking = st.toggle(
-            "啟用 PII 隱私去識別化遮罩",
-            value=toolkit.pii_masking_enabled,
-            help="送往 LLM 前遮罩 /Users/<name>/、C:\\Users\\<name>\\、/home/<name>/ 與敏感 URL Token。",
-        )
-        toolkit.pii_masking_enabled = pii_masking
-
-        col_w1, col_w2 = st.columns(2)
-        with col_w1:
-            work_start = int(st.number_input("上班時間 (時)", min_value=0, max_value=23, value=9))
-        with col_w2:
-            work_end = int(st.number_input("下班時間 (時)", min_value=0, max_value=23, value=18))
-        tz_offset = int(st.number_input("本地時區 (UTC±小時)", min_value=-12, max_value=14, value=8))
-
-        if st.button("🗑️ 清空暫存證據與對話", width="stretch"):
-            toolkit.db.clear()
-            toolkit.latest_report = None
-            st.session_state.chat_messages = []
-            st.session_state.investigator = None
-            st.rerun()
-
-    return api_key, base_url, model_name, pii_masking, work_start, work_end, tz_offset
-
-
-def _render_chat_column(
-    toolkit: ForensicToolkit,
-    api_key: str,
-    base_url: str,
-    model_name: str,
-    work_start: int,
-    work_end: int,
-    tz_offset: int,
-) -> None:
-    st.subheader("🤖 AI 鑑識調查員對話 (Tool-Driven Investigation)")
-
-    demo_cols = st.columns(3)
-    if demo_cols[0].button("🔍 全面外洩調查並產出報告", width="stretch"):
-        st.session_state.pending_prompt = (
-            "請分析所有已載入的跨平台證據，找出非工作時間的異常活動與可疑攻擊序列，"
-            "並呼叫 export_forensic_report 產出完整鑑識報告。"
-        )
-    if demo_cols[1].button("🌙 凌晨 01:00–03:00 跨平台軌跡", width="stretch"):
-        st.session_state.pending_prompt = (
-            "請比對 2026-12-14T17:00:00Z 到 2026-12-14T19:00:00Z（UTC+8 凌晨 01:00–03:00）之間，"
-            "macOS、Windows 與 Linux 是否存在人為外洩或入侵關聯？"
-        )
-    if demo_cols[2].button("🐧 Linux SSH 暴力破解與提權", width="stretch"):
-        st.session_state.pending_prompt = (
-            "請專注調查 Linux 證據中的 SSH 登入失敗、成功登入來源 IP、sudo 提權指令以及是否有人為清除日誌軌跡。"
-        )
-
-    for msg in st.session_state.chat_messages:
-        with st.chat_message(msg["role"]):
-            if msg.get("trace"):
-                with st.expander(f"🔧 工具呼叫軌跡 ({len(msg['trace'])} 次)", expanded=False):
-                    for rec in msg["trace"]:
-                        st.markdown(
-                            f"- **`{rec['tool_name']}`** ({rec['duration_ms']} ms) — {rec['result_summary']}"
-                        )
-                        st.json(rec["arguments"])
-            st.markdown(msg["content"])
-
-    user_input = st.chat_input("輸入鑑識調查問題（例如：調查昨天凌晨的可疑外洩行為）...")
-    prompt = st.session_state.pending_prompt or user_input
-    if st.session_state.pending_prompt:
-        st.session_state.pending_prompt = None
-
-    if not prompt:
-        if not api_key.strip():
-            st.info(
-                "💡 尚未填寫 LLM API Key：您仍可在右側進行離線時間軸探索、異常偵測與報告匯出；"
-                "若要啟用自然語言對話推理，請於左側欄填入 OpenAI API Key 或本地 Ollama URL。"
-            )
-        return
-
-    if toolkit.db.get_activity_summary()["total_events"] == 0:
-        st.warning("請先於左側欄「上傳證據檔」或點擊「一鍵生成並載入模擬證據檔」。")
-        return
-
-    st.session_state.chat_messages.append({"role": "user", "content": prompt})
-    with st.chat_message("user"):
-        st.markdown(prompt)
-
-    if not api_key.strip():
-        with st.chat_message("assistant"):
-            anomalies = toolkit.detect_suspicious_anomalies(
-                work_hour_start=work_start,
-                work_hour_end=work_end,
-                tz_offset_hours=tz_offset,
-            )
-            offline_msg = (
-                f"⚠️ 未設定 API Key，已切換為**離線自動異常摘要**：\n\n"
-                f"- 總分析事件數：`{anomalies['total_events_analyzed']}`\n"
-                f"- 非工作時間事件數：`{anomalies['off_hours_events_count']}`\n"
-                f"- 整體風險評級：**{anomalies['overall_risk_level']}**\n"
-                f"- 偵測到攻擊序列數：`{len(anomalies['detected_attack_sequences'])}`\n\n"
-                "請於右側「鑑識報告預覽」點擊生成離線報告，或於左側填入 API Key 以啟用完整 LLM 對話。"
-            )
-            st.markdown(offline_msg)
-            st.session_state.chat_messages.append({"role": "assistant", "content": offline_msg})
-        return
-
-    investigator = ForensicInvestigator(
-        toolkit=toolkit,
-        api_key=api_key,
-        base_url=base_url,
-        model=model_name,
-    )
-    if st.session_state.investigator is not None:
-        investigator.history = st.session_state.investigator.history
-    st.session_state.investigator = investigator
-
-    with st.chat_message("assistant"):
-        trace_records: list[dict[str, Any]] = []
-        with st.status("🔎 Agent 正在查詢鑑識工具與推理...", expanded=True) as status_box:
-
-            def _on_tool(record: ToolCallRecord) -> None:
-                trace_records.append(
-                    {
-                        "tool_name": record.tool_name,
-                        "arguments": record.arguments,
-                        "result_summary": record.result_summary,
-                        "duration_ms": record.duration_ms,
-                    }
-                )
-                st.write(
-                    f"呼叫 **`{record.tool_name}`** (`{record.duration_ms} ms`) → {record.result_summary}"
-                )
-
-            try:
-                result = investigator.investigate(
-                    user_query=prompt,
-                    work_hour_start=work_start,
-                    work_hour_end=work_end,
-                    tz_offset_hours=tz_offset,
-                    on_tool_call=_on_tool,
-                )
-                status_box.update(
-                    label=f"✅ 調查完成（共執行 {len(trace_records)} 次工具查詢）",
-                    state="complete",
-                    expanded=False,
-                )
-                st.markdown(result.answer)
-                st.session_state.chat_messages.append(
-                    {
-                        "role": "assistant",
-                        "content": result.answer,
-                        "trace": trace_records,
-                    }
-                )
-            except Exception as exc:  # noqa: BLE001
-                status_box.update(label="❌ Agent 呼叫失敗", state="error", expanded=True)
-                err_msg = f"LLM 推理錯誤：{exc}"
-                st.error(err_msg)
-                st.session_state.chat_messages.append({"role": "assistant", "content": err_msg})
-
-
-def _render_visualization_column(
-    toolkit: ForensicToolkit,
-    pii_masking: bool,
-    work_start: int,
-    work_end: int,
-    tz_offset: int,
-) -> None:
-    st.subheader("📊 視覺化時間軸與鑑識報告")
-    summary = toolkit.get_activity_summary()
-    total_events = summary.get("total_events", 0)
-
-    if total_events == 0:
-        st.info("尚未載入任何證據檔案。請從左側欄上傳檔案或一鍵生成跨平台模擬證據。")
-        return
-
-    anomalies = toolkit.detect_suspicious_anomalies(
-        work_hour_start=work_start,
-        work_hour_end=work_end,
-        tz_offset_hours=tz_offset,
-    )
-    flagged_ids = set(anomalies.get("flagged_event_ids", []))
-
-    k1, k2, k3, k4 = st.columns(4)
-    k1.metric("總事件數", total_events)
-    k2.metric("非工作時間事件", anomalies["off_hours_events_count"])
-    k3.metric("偵測攻擊序列", len(anomalies["detected_attack_sequences"]))
-    k4.metric("整體風險評級", anomalies["overall_risk_level"])
-
-    tab_timeline, tab_anomalies, tab_events, tab_report = st.tabs(
-        ["📈 互動時間軸", "🚨 異常序列偵測", "📋 標準化事件表", "📑 鑑識報告匯出"]
-    )
-
-    raw_events = toolkit.db.query_events(limit=5000)
-    local_tz = timezone(timedelta(hours=tz_offset))
+def _status_summary_rows(
+    descriptors: list[SourceDescriptor],
+    results: dict[str, ReadResult],
+) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
-    for ev in raw_events:
-        details_view = mask_pii_data(ev.details) if pii_masking else ev.details
-        is_flagged = ev.event_id in flagged_ids
-        local_dt = ev.timestamp_utc.astimezone(local_tz)
+    for desc in descriptors:
+        res = results.get(desc.source_id)
+        if res is None:
+            rows.append(
+                {
+                    "資料來源": desc.name,
+                    "狀態": "⏳ 尚未掃描",
+                    "筆數": "-",
+                    "備註 / 失敗原因": "",
+                }
+            )
+            continue
+        reason = res.error or ("；".join(res.warnings) if res.warnings else "")
         rows.append(
             {
-                "event_id": ev.event_id,
-                "timestamp_utc": ev.timestamp_utc.isoformat(),
-                "timestamp_local": local_dt.replace(tzinfo=None),
-                "timestamp_local_str": local_dt.strftime("%Y-%m-%d %H:%M:%S"),
-                "os_type": ev.os_type.upper(),
-                "artifact_source": ev.artifact_source,
-                "event_category": ev.event_category,
-                "actor_or_app": mask_pii_data(ev.actor_or_app) if pii_masking else ev.actor_or_app,
-                "action": ev.action,
-                "risk_flag": "異常 / 非工作時間" if is_flagged else "正常活動",
-                "details": str(details_view)[:240],
+                "資料來源": desc.name,
+                "狀態": _STATUS_BADGES.get(res.status, res.status),
+                "筆數": res.row_count,
+                "備註 / 失敗原因": reason[:160],
             }
         )
-    df = pd.DataFrame(rows)
+    return rows
 
-    with tab_timeline:
-        fig = px.scatter(
-            df,
-            x="timestamp_local",
-            y="os_type",
-            color="risk_flag",
-            symbol="event_category",
-            hover_data={
-                "timestamp_local": False,
-                "timestamp_local_str": True,
-                "timestamp_utc": True,
-                "actor_or_app": True,
-                "action": True,
-                "artifact_source": True,
-                "details": True,
-            },
-            color_discrete_map={
-                "異常 / 非工作時間": "#ef4444",
-                "正常活動": "#2563eb",
-            },
-            title=f"跨平台數位鑑識活動時間軸 (UTC{tz_offset:+d})",
-            height=420,
+
+def _render_sidebar() -> tuple[bool, bool, list[SourceDescriptor]]:
+    detected_os = st.session_state.detected_os
+    os_label = _OS_DISPLAY_NAMES.get(detected_os, detected_os)
+    descriptors = list_native_sources(detected_os)
+
+    with st.sidebar:
+        st.title("🔍 ForensicMind")
+        st.caption("本機 OS 原生資料檢視器（唯讀 / 來源獨立呈現）")
+        st.info(
+            f"**偵測到的作業系統**：`{os_label}` (`{platform.platform(terse=True)}`)\n\n"
+            f"{get_permission_hint(detected_os)}"
         )
-        fig.update_traces(marker={"size": 11, "line": {"width": 1, "color": "#0f172a"}})
-        fig.update_layout(xaxis_title="本地時間", yaxis_title="作業系統")
-        st.plotly_chart(fig, width="stretch")
 
-    with tab_anomalies:
-        sequences = anomalies.get("detected_attack_sequences", [])
-        if sequences:
-            for seq in sequences:
-                st.error(
-                    f"**[{seq['severity']}] {seq['os_type'].upper()} — {seq['pattern']}**\n\n"
-                    f"- 時間區間 (UTC): `{seq['start_utc']}` → `{seq['end_utc']}`\n"
-                    f"- 說明: {seq['description']}"
+        st.subheader("1. 本機原生紀錄掃描")
+        selected_ids: list[str] = []
+        with st.expander("勾選要掃描的資料來源", expanded=True):
+            for desc in descriptors:
+                default_checked = (not desc.experimental) and (
+                    desc.source_id != "macos_unified_logs"
                 )
-        else:
-            st.success("未偵測到跨階段異常攻擊序列。")
+                label = desc.name
+                if desc.requires_full_disk_access:
+                    label += " 🔒"
+                elif desc.requires_admin:
+                    label += " 🛡️"
+                checked = st.checkbox(
+                    label,
+                    value=default_checked,
+                    key=f"chk_{desc.source_id}",
+                    help=desc.description,
+                )
+                if checked:
+                    selected_ids.append(desc.source_id)
 
-        if anomalies.get("sensitive_tool_highlights"):
-            st.markdown("#### 敏感工具 / 指令命中摘要")
-            st.dataframe(
-                pd.DataFrame(anomalies["sensitive_tool_highlights"])[
-                    ["timestamp_utc", "os_type", "actor_or_app", "action", "artifact_source"]
-                ],
-                width="stretch",
-            )
-
-    with tab_events:
-        os_filter = st.multiselect(
-            "篩選作業系統",
-            options=sorted(df["os_type"].unique()),
-            default=sorted(df["os_type"].unique()),
-        )
-        only_flagged = st.checkbox("僅顯示異常 / 非工作時間事件", value=False)
-        filtered = df[df["os_type"].isin(os_filter)]
-        if only_flagged:
-            filtered = filtered[filtered["risk_flag"] == "異常 / 非工作時間"]
-        st.dataframe(
-            filtered[
-                [
-                    "timestamp_local_str",
-                    "timestamp_utc",
-                    "os_type",
-                    "event_category",
-                    "actor_or_app",
-                    "action",
-                    "risk_flag",
-                    "details",
-                ]
-            ],
+        scan_clicked = st.button(
+            "🚀 一鍵掃描本機原生紀錄",
+            type="primary",
             width="stretch",
-            height=420,
+            disabled=not selected_ids,
+        )
+        if scan_clicked:
+            with st.spinner("正在以唯讀模式掃描勾選的本機原生來源..."):
+                os_key, results = scan_and_read_local_os(
+                    source_ids=selected_ids,
+                    os_type=detected_os,
+                )
+                st.session_state.detected_os = os_key
+                for res in results:
+                    st.session_state.read_results[res.source_id] = res
+            ok_count = sum(1 for r in results if r.status == "ok")
+            total_rows = sum(r.row_count for r in results if r.status == "ok")
+            st.success(f"掃描完成：{ok_count}/{len(results)} 個來源讀到資料（共 {total_rows:,} 筆）。")
+
+        st.subheader("2. 顯示與隱私選項")
+        pii_masking = st.toggle(
+            "啟用 PII 遮罩（預設關閉）",
+            value=DEFAULT_PII_MASKING_ENABLED,
+            help="預設關閉，完整顯示原始路徑、URL 與帳號名稱。手動開啟後才會將使用者名稱與敏感 URL 參數替換為 [REDACTED]。",
+        )
+        show_hashes = st.toggle(
+            "顯示檔案完整性雜湊（選用 SHA-256 / MD5）",
+            value=False,
+            help="預設關閉，不阻擋讀取速度；開啟後會於各分頁顯示檔案雜湊值。",
         )
 
-    with tab_report:
-        if st.button("📝 立即產生 / 更新離線鑑識報告", width="stretch"):
-            _build_offline_report(toolkit, work_start, work_end, tz_offset)
-            st.success("已產生最新鑑識報告！")
+        st.divider()
+        st.subheader("3. 手動開啟指定檔案（跨 OS 支援）")
+        all_sources = list_native_sources("all")
+        source_options = {f"[{s.os_type.upper()}] {s.name}": s.source_id for s in all_sources}
+        chosen_label = st.selectbox("選擇對應解析器", options=list(source_options.keys()))
+        manual_path = st.text_input("本機檔案或目錄路徑（選填）", placeholder="/path/to/artifact")
+        uploaded = st.file_uploader("或上傳單一檔案檢視", accept_multiple_files=False)
 
-        report = toolkit.latest_report
-        if report is None:
-            st.info("尚未產生報告。可點擊上方按鈕產生離線報告，或請 AI 調查員執行 `export_forensic_report`。")
-        else:
-            dl1, dl2 = st.columns(2)
-            stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-            dl1.download_button(
-                "⬇️ 下載 Markdown 報告 (.md)",
-                data=report.markdown_content.encode("utf-8"),
-                file_name=f"forensic_report_{stamp}.md",
-                mime="text/markdown",
-                width="stretch",
+        if st.button("📂 讀取指定來源", width="stretch"):
+            target_id = source_options[chosen_label]
+            target_path: str | None = None
+            if uploaded is not None:
+                safe_name = Path(uploaded.name).name
+                dest = Path(st.session_state.upload_dir.name) / safe_name
+                dest.write_bytes(uploaded.getvalue())
+                target_path = str(dest)
+            elif manual_path.strip():
+                target_path = manual_path.strip()
+
+            if target_path is None:
+                st.warning("請輸入本機路徑或上傳一個檔案。")
+            else:
+                res = read_native_source(target_id, path=target_path)
+                st.session_state.read_results[res.source_id] = res
+                if res.status == "ok":
+                    st.success(f"成功讀取 {res.row_count:,} 筆：{res.source_name}")
+                else:
+                    st.warning(f"{_STATUS_BADGES.get(res.status, res.status)}：{res.error or '無資料'}")
+
+        if st.session_state.read_results:
+            st.divider()
+            st.subheader("4. 來源讀取狀態表")
+            status_df = pd.DataFrame(
+                _status_summary_rows(descriptors, st.session_state.read_results)
             )
-            dl2.download_button(
-                "⬇️ 下載 HTML 報告 (.html)",
-                data=report.html_content.encode("utf-8"),
-                file_name=f"forensic_report_{stamp}.html",
-                mime="text/html",
-                width="stretch",
+            st.dataframe(status_df, width="stretch", hide_index=True)
+
+            # Show any manually loaded cross-OS sources outside the detected OS list
+            local_ids = {d.source_id for d in descriptors}
+            extra_results = [
+                r for sid, r in st.session_state.read_results.items() if sid not in local_ids
+            ]
+            if extra_results:
+                st.caption("已手動載入的其他 OS 來源：")
+                extra_df = pd.DataFrame(
+                    [
+                        {
+                            "來源": f"[{r.os_type.upper()}] {r.source_name}",
+                            "狀態": _STATUS_BADGES.get(r.status, r.status),
+                            "筆數": r.row_count,
+                        }
+                        for r in extra_results
+                    ]
+                )
+                st.dataframe(extra_df, width="stretch", hide_index=True)
+
+            if st.button("🗑️ 清空已載入結果", width="stretch"):
+                st.session_state.read_results = {}
+                st.rerun()
+
+    return pii_masking, show_hashes, descriptors
+
+
+def _render_source_tab(
+    result: ReadResult,
+    pii_masking: bool,
+    show_hashes: bool,
+) -> None:
+    st.markdown(f"### {result.source_name}")
+    st.caption(f"**OS**: `{result.os_type.upper()}` ｜ **筆數**: `{result.row_count:,}` ｜ **讀取時間 (UTC)**: `{result.parsed_at_utc.strftime('%Y-%m-%d %H:%M:%S')}`")
+
+    if result.source_path:
+        st.code(f"原始路徑：{result.source_path}", language="text")
+
+    for warn in result.warnings:
+        st.warning(warn)
+
+    if result.copy_info and result.copy_info.copied_for_lock_bypass:
+        sidecar_note = (
+            f"（含 WAL/SHM：{', '.join(result.copy_info.copied_sidecars)}）"
+            if result.copy_info.copied_sidecars
+            else ""
+        )
+        st.info(f"🛡️ 已透過暫存唯讀副本讀取 {sidecar_note}，未修改原始檔案。")
+
+    if show_hashes and result.source_path:
+        first_path = Path(result.source_path.split(" | ")[0])
+        if first_path.is_file():
+            try:
+                h = compute_file_hashes(first_path)
+                st.caption(
+                    f"檔案大小：`{h['file_size_bytes']:,}` Bytes ｜ "
+                    f"SHA-256：`{h['sha256']}` ｜ MD5：`{h['md5']}`"
+                )
+            except Exception as exc:  # noqa: BLE001
+                st.caption(f"雜湊計算略過：{exc}")
+
+    rows = apply_pii_mask(result.rows, enabled=pii_masking)
+    df = pd.DataFrame(rows)
+    if result.columns:
+        ordered_cols = [c for c in result.columns if c in df.columns]
+        remaining = [c for c in df.columns if c not in ordered_cols]
+        df = df[ordered_cols + remaining]
+
+    col_search, col_limit = st.columns([3, 1])
+    with col_search:
+        keyword = st.text_input(
+            "關鍵字篩選（比對所有欄位）",
+            key=f"search_{result.source_id}",
+            placeholder="輸入檔名、網址、App 名稱或時間...",
+        ).strip()
+    with col_limit:
+        max_rows = int(
+            st.number_input(
+                "顯示筆數上限",
+                min_value=10,
+                max_value=20000,
+                value=min(max(10, len(df)), 1000),
+                step=100,
+                key=f"limit_{result.source_id}",
             )
-            st.markdown(report.markdown_content)
+        )
+
+    filtered_df = df
+    if keyword and not df.empty:
+        lowered = keyword.lower()
+        mask = df.apply(
+            lambda col: col.astype(str).str.lower().str.contains(lowered, regex=False, na=False)
+        ).any(axis=1)
+        filtered_df = df[mask]
+
+    display_df = filtered_df.head(max_rows)
+    st.dataframe(display_df, width="stretch", height=460, hide_index=True)
+
+    c_info, c_dl = st.columns([3, 1])
+    with c_info:
+        st.caption(f"符合篩選：`{len(filtered_df):,}` 筆（目前顯示 `{len(display_df):,}` 筆）")
+    with c_dl:
+        csv_bytes = filtered_df.to_csv(index=False).encode("utf-8-sig")
+        st.download_button(
+            "⬇️ 匯出 CSV",
+            data=csv_bytes,
+            file_name=f"{result.source_id}.csv",
+            mime="text/csv",
+            key=f"dl_{result.source_id}",
+            width="stretch",
+        )
 
 
 def main() -> None:
     _init_session_state()
-    toolkit: ForensicToolkit = st.session_state.toolkit
+    pii_masking, show_hashes, _descriptors = _render_sidebar()
 
-    api_key, base_url, model_name, pii_masking, work_start, work_end, tz_offset = _render_sidebar(
-        toolkit
-    )
+    st.header("本機作業系統原生紀錄檢視")
+    results: dict[str, ReadResult] = st.session_state.read_results
 
-    left_col, right_col = st.columns([1.05, 1.15], gap="large")
-    with left_col:
-        _render_chat_column(
-            toolkit, api_key, base_url, model_name, work_start, work_end, tz_offset
+    if not results:
+        st.info(
+            "請於左側欄勾選要掃描的來源，點擊「**一鍵掃描本機原生紀錄**」，"
+            "或在下方「手動開啟指定檔案」載入單一原生紀錄檔案。\n\n"
+            "每個有成功讀到資料的來源會各自獨立開啟一個分頁，完整保留原生欄位，"
+            "不會強制混進同一個統一時間軸。"
         )
-    with right_col:
-        _render_visualization_column(
-            toolkit, pii_masking, work_start, work_end, tz_offset
-        )
+        return
+
+    successful_results = [r for r in results.values() if r.status == "ok" and r.row_count > 0]
+
+    if not successful_results:
+        st.warning("目前的掃描結果沒有任何包含資料的來源。請檢查左側欄的狀態表與權限提示。")
+        summary_rows = [
+            {
+                "來源": f"[{r.os_type.upper()}] {r.source_name}",
+                "狀態": _STATUS_BADGES.get(r.status, r.status),
+                "筆數": r.row_count,
+                "原因 / 備註": r.error or "；".join(r.warnings),
+                "路徑": r.source_path or "",
+            }
+            for r in results.values()
+        ]
+        st.dataframe(pd.DataFrame(summary_rows), width="stretch", hide_index=True)
+        return
+
+    tab_labels = [f"{r.source_name} ({r.row_count:,})" for r in successful_results]
+    tabs = st.tabs(tab_labels)
+    for tab, res in zip(tabs, successful_results):
+        with tab:
+            _render_source_tab(res, pii_masking=pii_masking, show_hashes=show_hashes)
 
 
 if __name__ == "__main__":

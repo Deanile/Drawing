@@ -28,7 +28,7 @@ def ingest_and_verify_evidence(file_paths: list[str]) -> dict[str, Any]:
     return get_default_toolkit().dispatch_tool(
         "ingest_and_verify_evidence",
         {"file_paths": file_paths},
-        apply_pii_mask=True,
+        apply_pii_mask=get_default_toolkit().pii_masking_enabled,
     )
 
 
@@ -38,7 +38,7 @@ def get_activity_summary() -> dict[str, Any]:
     return get_default_toolkit().dispatch_tool(
         "get_activity_summary",
         {},
-        apply_pii_mask=True,
+        apply_pii_mask=get_default_toolkit().pii_masking_enabled,
     )
 
 
@@ -62,7 +62,7 @@ def get_timeline_events(
             "keyword": keyword,
             "limit": limit,
         },
-        apply_pii_mask=True,
+        apply_pii_mask=get_default_toolkit().pii_masking_enabled,
     )
 
 
@@ -80,7 +80,7 @@ def detect_suspicious_anomalies(
             "work_hour_end": work_hour_end,
             "tz_offset_hours": tz_offset_hours,
         },
-        apply_pii_mask=True,
+        apply_pii_mask=get_default_toolkit().pii_masking_enabled,
     )
 
 
@@ -100,7 +100,7 @@ def export_forensic_report(
             "timeline_findings": timeline_findings,
             "risk_assessment": risk_assessment,
         },
-        apply_pii_mask=True,
+        apply_pii_mask=get_default_toolkit().pii_masking_enabled,
     )
 
 

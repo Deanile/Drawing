@@ -1,10 +1,11 @@
-"""Tests for core security controls, read-only SQLite mounting, PII masking, and ForensicDatabase."""
+"""Tests for core security controls, temp-copy read-only SQLite, PII defaults, and ForensicDatabase."""
 
 from __future__ import annotations
 
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -12,33 +13,95 @@ from core.database import ForensicDatabase
 from core.models import EvidenceMetadata, UnifiedEvent
 from core.security import (
     COREDATA_EPOCH_OFFSET,
+    DEFAULT_PII_MASKING_ENABLED,
+    apply_pii_mask,
+    cleanup_temp_copy,
     compute_file_hashes,
+    copy_to_temp_readonly,
     coredata_to_utc,
     mask_pii_data,
     mask_pii_text,
     open_sqlite_readonly,
+    open_sqlite_readonly_safe,
     validate_evidence_path,
 )
 
 
 def test_coredata_to_utc_conversion() -> None:
-    # CoreData 0 == 2001-01-01T00:00:00Z (Unix 978307200)
     dt_zero = coredata_to_utc(0)
     assert dt_zero == datetime(2001, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
     assert int(dt_zero.timestamp()) == COREDATA_EPOCH_OFFSET
 
-    # Verify timezone-aware UTC output
     sample_ts = coredata_to_utc(818962800.0)
     assert sample_ts.tzinfo == timezone.utc
     assert int(sample_ts.timestamp()) == 818962800 + 978307200
 
 
-def test_forbidden_live_system_paths_blocked() -> None:
-    with pytest.raises(PermissionError):
-        validate_evidence_path("/private/var/db/CoreDuet/Knowledge/knowledgeC.db")
+def test_live_native_path_not_blocked_by_policy(tmp_path: Path) -> None:
+    # Missing native-style path should raise FileNotFoundError (NOT forbidden-path PermissionError).
+    fake_native = tmp_path / "var" / "db" / "CoreDuet" / "missing.db"
+    with pytest.raises(FileNotFoundError):
+        validate_evidence_path(fake_native)
 
-    with pytest.raises(PermissionError):
-        validate_evidence_path("/etc/shadow")
+    # Actual OS-level PermissionError must propagate with a clear permission message.
+    existing = tmp_path / "restricted.db"
+    existing.write_bytes(b"secret")
+    with patch("pathlib.Path.stat", side_effect=PermissionError("Operation not permitted")):
+        with pytest.raises(PermissionError, match="無權限存取路徑"):
+            validate_evidence_path(existing)
+
+
+def test_pii_masking_default_is_false() -> None:
+    assert DEFAULT_PII_MASKING_ENABLED is False
+    sample = "Opened /Users/alice.lin/Documents/report.pdf?token=abc123"
+    # Default apply_pii_mask leaves text completely intact.
+    assert apply_pii_mask(sample) == sample
+    assert apply_pii_mask({"path": sample}) == {"path": sample}
+    # Explicit opt-in masks sensitive values.
+    assert apply_pii_mask(sample, enabled=True) == "Opened /Users/[REDACTED]/Documents/report.pdf?token=[REDACTED]"
+
+
+def test_temp_copy_and_safe_readonly_sqlite(tmp_path: Path) -> None:
+    db_file = tmp_path / "live_sample.db"
+    rw_conn = sqlite3.connect(db_file)
+    rw_conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)")
+    rw_conn.execute("INSERT INTO items (label) VALUES ('original')")
+    rw_conn.commit()
+    rw_conn.close()
+
+    # Simulate sidecar WAL file present alongside main DB
+    wal_file = tmp_path / "live_sample.db-wal"
+    wal_file.write_bytes(b"")
+
+    before = compute_file_hashes(db_file)
+
+    # Direct temp-copy helper copies main file + sidecar and cleans up cleanly
+    copy_info = copy_to_temp_readonly(db_file, include_sqlite_sidecars=True)
+    try:
+        assert Path(copy_info.temp_copy_path).is_file()
+        assert "live_sample.db-wal" in copy_info.copied_sidecars
+    finally:
+        cleanup_temp_copy(copy_info)
+    assert not Path(copy_info.temp_dir).exists()
+
+    # open_sqlite_readonly_safe falls back to temp copy on SQLite lock error
+    def _raise_locked(_path: str | Path) -> sqlite3.Connection:
+        raise sqlite3.OperationalError("database is locked")
+
+    with patch("core.security.open_sqlite_readonly", side_effect=_raise_locked):
+        with open_sqlite_readonly_safe(db_file) as (conn, used_copy):
+            assert used_copy is not None
+            assert used_copy.copied_for_lock_bypass is True
+            rows = conn.execute("SELECT label FROM items").fetchall()
+            assert rows[0]["label"] == "original"
+            with pytest.raises(sqlite3.OperationalError):
+                conn.execute("INSERT INTO items (label) VALUES ('tamper')")
+        assert not Path(used_copy.temp_dir).exists()
+
+    # Original DB must be byte-for-byte unchanged
+    after = compute_file_hashes(db_file)
+    assert before["sha256"] == after["sha256"]
+    assert before["md5"] == after["md5"]
 
 
 def test_compute_file_hashes_and_readonly_sqlite(tmp_path: Path) -> None:
@@ -140,7 +203,6 @@ def test_forensic_database_parameterized_queries_and_sqli_safety() -> None:
     assert summary["total_events"] == 2
     assert summary["events_by_os"]["macos"] == 2
 
-    # SQL injection payload passed as keyword should be safely treated as literal text
     sqli_results = db.query_events(keyword="'; DROP TABLE events; --")
     assert sqli_results == []
     assert db.get_activity_summary()["total_events"] == 2

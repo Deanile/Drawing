@@ -362,20 +362,18 @@ def test_investigator_multi_turn_tool_calling_loop(tmp_path: Path) -> None:
     assert result.latest_report.title == "Mocked AI Investigation Report"
 
 
-def test_streamlit_app_smoke_render_and_mock_ingest() -> None:
+def test_streamlit_app_smoke_render_and_local_scan() -> None:
     app_path = Path(__file__).resolve().parent.parent / "app.py"
     at = AppTest.from_file(str(app_path), default_timeout=20)
     at.run()
     assert not at.exception
 
-    # Click the "one-click generate and load mock evidence" sidebar button
-    mock_btn = next(b for b in at.button if "一鍵生成並載入模擬證據檔" in b.label)
-    mock_btn.click().run()
-    assert not at.exception
-    assert at.session_state["toolkit"].db.get_activity_summary()["total_events"] >= 35
+    # PII masking toggle must default to False per AGENTS.md / SPEC.md
+    pii_toggle = next(t for t in at.toggle if "PII" in t.label)
+    assert pii_toggle.value is False
 
-    # Generate offline forensic report inside the dashboard
-    report_btn = next(b for b in at.button if "產生 / 更新離線鑑識報告" in b.label)
-    report_btn.click().run()
+    # Click the "one-click scan local native artifacts" sidebar button (must never crash even with PermissionError)
+    scan_btn = next(b for b in at.button if "一鍵掃描本機原生紀錄" in b.label)
+    scan_btn.click().run()
     assert not at.exception
-    assert at.session_state["toolkit"].latest_report is not None
+    assert len(at.session_state["read_results"]) > 0

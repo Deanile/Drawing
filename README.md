@@ -1,58 +1,120 @@
-# ForensicMind — 跨平台數位鑑識 AI 調查員 (Cross-Platform DFIR Agent)
+# ForensicMind — 本機 OS 原生資料檢視器 (Local OS Native Artifact Viewer)
 
-**ForensicMind** 是一個結合 **AI Agent 工具介接（Function Calling / MCP）** 與 **數位鑑識（DFIR）** 的跨平台離線證據分析系統。透過統一事件架構（Unified Event Schema），支援解析 **macOS (`knowledgeC.db`)**、**Windows (`ActivitiesCache.db`)** 與 **Linux (`auth.log` / shell history)** 的使用者行為紀錄，並由 AI Agent 自主推理時間軸與異常軌跡、產出符合證據保全規範的鑑識報告。
+**ForensicMind** 是一個跨平台的**本機 OS 原生紀錄唯讀檢視器**（Python 3.11+ / `uv` / Streamlit）。系統會依 `platform.system()` 自動偵測目前作業系統，各自解析原生檔案並保留原始欄位，於獨立分頁中完整呈現、篩選與匯出 CSV，**不強制將不同來源混進單一統一時間軸或事件格式**。
 
-## 核心特色
-- **工具驅動推理**：Agent 透過 `ingest_and_verify_evidence`、`get_activity_summary`、`get_timeline_events`、`detect_suspicious_anomalies`、`export_forensic_report` 主動向暫存庫查詢，避免直接將大量日誌塞入 Context Window。
-- **跨平台 Adapter 架構**：統一解析 macOS CoreData (`+ 978307200`)、Windows Timeline (`AppId` JSON / Payload) 與 Linux Syslog / Zsh / Bash History，並可運行於 macOS、Windows 與 Linux（Python 3.11+ + `uv` + Streamlit）。
-- **資安與證據保全 (Chain of Custody)**：
-  - 載入證據前計算 **SHA-256 / MD5** 雜湊值
-  - SQLite 強制採用 **URI 唯讀模式 (`?mode=ro`)** 並阻擋存取即時受保護系統路徑
-  - **PII 去識別化遮罩**（遮罩本機帳號路徑與敏感 URL Query Parameters）
-  - 參數化 SQL 查詢防範 SQL Injection 與 Prompt Injection 防護
-- **MCP Server 支援**：透過 `mcp_server.py`（`mcp` SDK `MCPServer`）將 5 個鑑識工具封裝為標準 MCP Server，供 Claude Desktop / Cursor / Antigravity 外部掛載。
+## 核心設計原則
+
+- **來源獨立、原生優先**：每個資料來源各自輸出專屬結構化欄位（例如 `QuarantineEventsV2` 直接呈現 `時間_UTC / 來源網址 / 來源App / 檔案或發送者`；`Recent .lnk` 直接呈現 `開啟時間_UTC / 檔名 / 原始路徑`；`Prefetch` 直接呈現 `程式名稱 / 執行次數 / 最後執行時間_UTC`）。
+- **唯讀安全與鎖檔處理**：
+  - SQLite 檔案一律透過 URI 唯讀模式（`?mode=ro`）與 `PRAGMA query_only = ON` 開啟。
+  - 遇到使用中鎖檔或唯讀目錄 WAL 時，自動複製主檔與 `-wal`/`-shm` 至 `tempfile` 暫存目錄，再以唯讀模式讀取副本，讀取結束後自動清理，絕不修改原始檔案。
+- **允許本機唯讀掃描與優雅降級**：支援直接掃描本機 OS 原生路徑；若遇權限不足、檔案不存在、缺少選用套件或格式不相容，會記錄於狀態表並略過該來源，絕不崩潰。
+- **隱私與完整性預設**：
+  - **PII 遮罩預設關閉（`False`）**，完整顯示原始路徑、URL 與帳號名稱；側邊欄提供手動開關可選擇性啟用。
+  - **SHA-256 / MD5 雜湊為選用功能**（側邊欄開關控制），不阻擋讀取流程。
+- **跨平台與注入防護**：檔案操作全面使用 `pathlib.Path`；SQL 查詢全面參數化；外部指令（`mdls`、`log show`）僅使用固定參數 list，禁止 `shell=True`、`eval` 與 `exec`。
+
+## 支援的原生資料來源
+
+### macOS（`parsers/macos/`）
+
+| 資料來源 | 預設路徑 / 工具 | 權限需求 | 解析方式 |
+| --- | --- | --- | --- |
+| `knowledgeC.db` | `~/Library/Application Support/Knowledge/knowledgeC.db` | Full Disk Access | 內建 `sqlite3`（CoreData `+978307200` 轉 UTC） |
+| `QuarantineEventsV2` | `~/Library/Preferences/com.apple.LaunchServices.QuarantineEventsV2` | Full Disk Access | 內建 `sqlite3`（CoreData `+978307200` 轉 UTC） |
+| SharedFileList / Recent Items | `~/Library/Application Support/com.apple.sharedfilelist/`、`~/Library/Preferences/com.apple.recentitems.plist` | Full Disk Access | 內建 `plistlib` + NSKeyedArchiver / Bookmark 文字提取 |
+| Spotlight / `mdls` | `~/Downloads`、`~/Desktop`（或指定路徑） | 依目錄權限 | 唯讀系統指令 `mdls`（參數 list） |
+| Safari `History.db` | `~/Library/Safari/History.db` | Full Disk Access | 內建 `sqlite3`（與 Downloads 分開獨立分頁） |
+| Safari `Downloads.plist` | `~/Library/Safari/Downloads.plist` | Full Disk Access | 內建 `plistlib` |
+| `TCC.db` | `/Library/Application Support/com.apple.TCC/TCC.db`、`~/Library/Application Support/com.apple.TCC/TCC.db` | Full Disk Access | 內建 `sqlite3`（動態偵測欄位，相容多版 macOS） |
+| Unified Logs | `/var/db/diagnostics`（透過 `log show` 查詢） | 一般 / 視系統設定 | 唯讀系統指令 `log show --style ndjson` |
+| FSEvents / Biome SEGB | `/.fseventsd`、`~/Library/Biome` | Full Disk Access | Phase 3 實驗性預留（僅偵測路徑與權限） |
+
+### Windows（`parsers/windows/`）
+
+| 資料來源 | 預設路徑 | 權限需求 | 解析方式 |
+| --- | --- | --- | --- |
+| `ActivitiesCache.db` | `%LOCALAPPDATA%\ConnectedDevicesPlatform\<帳號>\ActivitiesCache.db` | 一般 | 內建 `sqlite3`（保留原始 AppId JSON 與 Payload） |
+| Recent 捷徑 (`.lnk`) | `%APPDATA%\Microsoft\Windows\Recent\` | 一般 | 純標準庫 `struct` 解析 MS-SHLLINK |
+| 資源回收筒 (`$I` / `$R`) | `C:\$Recycle.Bin\` | 系統管理員 | 純標準庫 `struct` 解析 `$I` v1/v2 並配對 `$R` |
+| Prefetch (`.pf`) | `C:\Windows\Prefetch\` | 系統管理員 | 純標準庫 `struct` 解析 SCCA v17/23/26/30（Win10/11 MAM 壓縮檔保留檔名與雜湊資訊） |
+| Jump Lists | `%APPDATA%\Microsoft\Windows\Recent\AutomaticDestinations\` | 一般 | 選用 `olefile` 展開串流；未安裝時列出檔案中繼資料 |
+| SRUM (`SRUDB.dat`) | `C:\Windows\System32\sru\SRUDB.dat` | 系統管理員 | 選用 `pyesedb`；未安裝時安全降級並回報標頭資訊 |
+| Event Logs (`.evtx`) | `C:\Windows\System32\winevt\Logs\` | 系統管理員 | 選用 `python-evtx`；未安裝時安全降級並提示安裝 |
+| Registry Hive (`NTUSER.DAT`) | `%USERPROFILE%\NTUSER.DAT` | 一般 | 選用 `python-registry`；未安裝時讀取 `regf` 標頭資訊 |
+
+### Linux（`parsers/linux/`）
+
+| 資料來源 | 預設路徑 | 解析方式 |
+| --- | --- | --- |
+| `auth.log` / `secure` | `/var/log/auth.log`、`/var/log/secure` | SSH 登入與 sudo 紀錄解析 |
+| Shell History | `~/.zsh_history`、`~/.bash_history` | Zsh / Bash 歷史指令與時間戳解析 |
 
 ## 快速開始
-```bash
-# 1. 複製環境變數範本並填入 API Key（或設定本地 Ollama）
-cp .env.example .env
 
-# 2. 使用 uv 安裝依賴
+```bash
+# 1. 使用 uv 安裝依賴
 uv sync
 
-# 3. 生成模擬測試證據檔 (macOS / Windows / Linux)
-uv run python sample_data/generate_mock_db.py
-
-# 4. 執行自動化測試
-uv run pytest -v
-
-# 5. 啟動 Streamlit 鑑識儀表板
+# 2. 啟動 Streamlit 本機 OS 原生資料檢視器
 uv run streamlit run app.py
 ```
 
-> 即使尚未設定 `OPENAI_API_KEY`，儀表板仍可完整運作離線證據解析、雜湊校驗、Plotly 互動時間軸、多階段異常序列偵測，以及 Markdown / HTML 鑑識報告匯出。
+### 權限設定提示
+- **macOS**：請在「系統設定 → 隱私權與安全性 → 完全磁碟取用權 (Full Disk Access)」授權您執行指令的終端機（如 Terminal / iTerm / VS Code），才能讀取 `~/Library/*` 與 Safari / `knowledgeC.db` / `QuarantineEventsV2` 等紀錄。
+- **Windows**：讀取 `SRUDB.dat`、`Prefetch`、`*.evtx`、`$Recycle.Bin` 等系統路徑時，建議以「系統管理員身分」開啟終端機執行。
 
-## MCP Server 掛載範例 (`mcp_server.py`)
-可將以下設定加入 Claude Desktop / Cursor / Antigravity 的 MCP 設定檔（請將 `/path/to/Drawing` 替換為專案實際絕對路徑）：
+### 介面操作重點
+- **側邊欄**：自動顯示偵測到的作業系統與權限提示；可勾選要掃描的來源後點擊「**一鍵掃描本機原生紀錄**」，並即時檢視各來源讀取狀態表（成功筆數 / 失敗原因）。亦支援手動輸入路徑或上傳單一檔案（可跨 OS 檢視）。
+- **主畫面**：依「有成功讀到資料的來源」動態建立 `st.tabs` 分頁；每個分頁顯示原始路徑、可排序的 `st.dataframe`、關鍵字篩選框與一鍵匯出 CSV 按鈕（UTF-8 with BOM，Excel 相容）。
+
+## 測試與模擬資料
+
+```bash
+# 生成 mock 測試樣本（knowledgeC.db / ActivitiesCache.db / auth.log / zsh_history）
+uv run python sample_data/generate_mock_db.py
+
+# 執行完整 pytest 測試套件
+uv run pytest -v
+```
+
+## 目錄結構
+
+```text
+Drawing/
+├── app.py                   # Streamlit 本機 OS 原生資料檢視介面
+├── core/
+│   ├── models.py            # SourceDescriptor / ScanResult / ReadResult / FileCopyInfo
+│   ├── security.py          # 唯讀 SQLite、暫存副本鎖檔處理、選用雜湊與 PII 遮罩（預設 False）
+│   ├── scanner.py           # 依 platform.system() 自動偵測與掃描原生來源
+│   └── database.py          # (選用) 既有 AI/MCP 工具使用的記憶體資料庫
+├── parsers/
+│   ├── common.py            # 共用 ReadResult / ScanResult 建構輔助
+│   ├── macos/               # macOS 原生來源讀取器
+│   ├── windows/             # Windows 原生來源讀取器
+│   └── linux/               # Linux 原生來源讀取器
+├── sample_data/             # 模擬測試資料生成器
+├── tests/                   # 自動化測試（安全性、暫存副本、原生解析器、UI Smoke Test）
+├── agent/                   # (選用) 既有 AI 輔助分析工具模組
+└── mcp_server.py            # (選用) 既有 MCP Server 入口
+```
+
+## 選用：MCP Server (`mcp_server.py`)
+
+專案仍保留既有的 `agent/` 與 `mcp_server.py` 供進階 AI/MCP 輔助整合（非檢視原生表格之必要條件）：
 
 ```json
 {
   "mcpServers": {
     "forensic-mind": {
       "command": "uv",
-      "args": [
-        "--directory",
-        "/path/to/Drawing",
-        "run",
-        "python",
-        "mcp_server.py"
-      ]
+      "args": ["--directory", "/path/to/Drawing", "run", "python", "mcp_server.py"]
     }
   }
 }
 ```
 
 ## 相關文件
-- [SPEC.md](SPEC.md)：完整系統架構、資料模型、解析器與資安控制規格書
-- [AGENTS.md](AGENTS.md)：AI Coding Agent 開發原則與資安不變量
-- [PROMPTS.md](PROMPTS.md)：Phase 1 ~ Phase 3 分階段開發提示詞
+- [SPEC.md](SPEC.md)：技術規格書與原生來源欄位定義
+- [AGENTS.md](AGENTS.md)：開發規範與資安不變量
+- [PROMPTS.md](PROMPTS.md)：分階段開發提示詞
