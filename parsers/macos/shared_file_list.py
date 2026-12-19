@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import plistlib
 import re
+import struct
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from core.models import ReadResult, ScanResult, SourceDescriptor
-from core.security import open_file_readonly_safe
+from core.security import coredata_to_utc, open_file_readonly_safe
 from parsers.common import (
     build_error_result,
     build_ok_result,
@@ -88,8 +89,108 @@ def _resolve_nskeyed(obj: Any, objects: list[Any], depth: int = 0) -> Any:
     return obj
 
 
+def _decode_bookmark_value(data: bytes, base: int, rel_offset: int) -> tuple[int, Any] | None:
+    """Decode a single value entry inside a macOS ``book`` Bookmark binary blob."""
+    abs_off = base + rel_offset
+    if abs_off < base or abs_off + 8 > len(data):
+        return None
+    length, data_type = struct.unpack_from("<II", data, abs_off)
+    payload_start = abs_off + 8
+    payload_end = payload_start + length
+    if payload_end > len(data):
+        return None
+    payload = data[payload_start:payload_end]
+
+    if data_type in (0x0101, 0x0901):  # UTF-8 string / URL string
+        return data_type, payload.decode("utf-8", errors="replace").rstrip("\x00")
+    if data_type == 0x0400 and length == 8:  # CoreData / Mac Absolute Time (big-endian double)
+        try:
+            core_ts = struct.unpack(">d", payload)[0]
+            if -1e9 < core_ts < 1e10:
+                return data_type, format_utc_iso(coredata_to_utc(core_ts))
+        except (OverflowError, OSError, ValueError):
+            return None
+        return None
+    if data_type == 0x0601 and length % 4 == 0:  # Array of relative offsets
+        items: list[Any] = []
+        count = length // 4
+        for idx in range(count):
+            item_rel = struct.unpack_from("<I", payload, idx * 4)[0]
+            decoded = _decode_bookmark_value(data, base, item_rel)
+            if decoded is not None:
+                items.append(decoded[1])
+        return data_type, items
+    return None
+
+
+def _parse_bookmark_blob(bookmark_bytes: bytes) -> dict[str, Any]:
+    """Parse macOS ``book`` Bookmark binary data into path, creation date, volume, and user."""
+    result: dict[str, Any] = {
+        "path": "",
+        "name": "",
+        "volume": "",
+        "volume_url": "",
+        "file_created_utc": None,
+        "username": "",
+        "fallback_paths": [],
+    }
+    if not bookmark_bytes:
+        return result
+
+    if len(bookmark_bytes) >= 64 and bookmark_bytes[:4] == b"book":
+        header_len = struct.unpack_from("<I", bookmark_bytes, 12)[0]
+        if 48 <= header_len < len(bookmark_bytes) - 4:
+            first_toc_rel = struct.unpack_from("<I", bookmark_bytes, header_len)[0]
+            toc_pos = header_len + first_toc_rel
+            visited: set[int] = set()
+            while 0 <= toc_pos <= len(bookmark_bytes) - 20 and toc_pos not in visited:
+                visited.add(toc_pos)
+                _toc_size, magic, _toc_id, next_toc_rel, entry_count = struct.unpack_from(
+                    "<IIIII", bookmark_bytes, toc_pos
+                )
+                if magic != 0xFFFFFFFE or entry_count > 2048:
+                    break
+                cur = toc_pos + 20
+                for _ in range(entry_count):
+                    if cur + 12 > len(bookmark_bytes):
+                        break
+                    key, val_rel, _reserved = struct.unpack_from("<III", bookmark_bytes, cur)
+                    cur += 12
+                    decoded = _decode_bookmark_value(bookmark_bytes, header_len, val_rel)
+                    if decoded is None:
+                        continue
+                    _dtype, val = decoded
+                    if key == 0x1004 and isinstance(val, list) and val:
+                        parts = [str(p).strip("/") for p in val if str(p).strip("/")]
+                        if parts:
+                            full_path = "/" + "/".join(parts)
+                            result["path"] = full_path
+                            result["name"] = parts[-1]
+                    elif key == 0x1040 and isinstance(val, str):
+                        result["file_created_utc"] = val
+                    elif key == 0x2010 and isinstance(val, str):
+                        result["volume_url"] = val
+                    elif key == 0x2012 and isinstance(val, str):
+                        result["volume"] = val
+                    elif key == 0xC012 and isinstance(val, str):
+                        result["username"] = val
+                if next_toc_rel == 0:
+                    break
+                toc_pos = header_len + next_toc_rel
+
+    if not result["path"]:
+        fallback = _extract_strings_from_bookmark(bookmark_bytes)
+        result["fallback_paths"] = fallback
+        if fallback:
+            result["path"] = fallback[0]
+            if not result["name"]:
+                result["name"] = Path(fallback[0].replace("file://", "")).name
+
+    return result
+
+
 def _extract_strings_from_bookmark(bookmark_bytes: bytes) -> list[str]:
-    """Best-effort extraction of readable paths/URLs from macOS Bookmark binary data."""
+    """Best-effort fallback extraction of readable paths/URLs from Bookmark binary data."""
     if not bookmark_bytes:
         return []
     matches = _PRINTABLE_PATH_RE.findall(bookmark_bytes)
@@ -106,10 +207,21 @@ def _extract_strings_from_bookmark(bookmark_bytes: bytes) -> list[str]:
     return results
 
 
+def _clean_list_label(file_path: Path) -> str:
+    """Turn a SharedFileList filename into a readable app or category label."""
+    stem = file_path.stem
+    prefix = "com.apple.LSSharedFileList."
+    if stem.startswith(prefix):
+        return stem[len(prefix) :]
+    return stem
+
+
 def _extract_items_from_plist(file_path: Path, data: Any, file_mtime_iso: str | None) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     if not isinstance(data, dict):
         return rows
+
+    list_label = _clean_list_label(file_path)
 
     # Handle NSKeyedArchiver (.sfl2 / .sfl3)
     if "$objects" in data and isinstance(data["$objects"], list):
@@ -129,23 +241,30 @@ def _extract_items_from_plist(file_path: Path, data: Any, file_mtime_iso: str | 
             name = item.get("Name") or item.get("name") or ""
             uuid_val = item.get("uuid") or item.get("UUID") or ""
             bookmark = item.get("Bookmark") or item.get("bookmark")
-            extracted_paths: list[str] = []
+            bm_info: dict[str, Any] = {}
             if isinstance(bookmark, (bytes, bytearray)):
-                extracted_paths = _extract_strings_from_bookmark(bytes(bookmark))
+                bm_info = _parse_bookmark_blob(bytes(bookmark))
             elif isinstance(bookmark, str):
-                extracted_paths = [bookmark]
+                bm_info = {"path": bookmark, "name": Path(bookmark).name}
 
-            if not name and extracted_paths:
-                name = Path(extracted_paths[0].replace("file://", "")).name
+            decoded_path = str(bm_info.get("path") or "")
+            if not name:
+                name = str(bm_info.get("name") or "")
+            if not name and decoded_path:
+                name = Path(decoded_path.replace("file://", "")).name
 
             rows.append(
                 {
+                    "來源App清單": list_label,
+                    "項目名稱": str(name),
+                    "推測路徑或URL": decoded_path,
+                    "檔案建立時間_UTC": bm_info.get("file_created_utc"),
+                    "清單修改時間_UTC": file_mtime_iso,
+                    "磁碟區": str(bm_info.get("volume") or ""),
+                    "Bookmark使用者": str(bm_info.get("username") or ""),
                     "清單檔案": file_path.name,
                     "序號": idx,
-                    "項目名稱": str(name),
-                    "推測路徑或URL": " | ".join(extracted_paths[:3]),
                     "UUID": str(uuid_val),
-                    "清單修改時間_UTC": file_mtime_iso,
                     "來源檔案路徑": str(file_path),
                 }
             )
@@ -162,15 +281,26 @@ def _extract_items_from_plist(file_path: Path, data: Any, file_mtime_iso: str | 
                 continue
             name = item.get("Name", "")
             bookmark = item.get("Bookmark")
-            paths = _extract_strings_from_bookmark(bytes(bookmark)) if isinstance(bookmark, (bytes, bytearray)) else []
+            bm_info = (
+                _parse_bookmark_blob(bytes(bookmark))
+                if isinstance(bookmark, (bytes, bytearray))
+                else {}
+            )
+            decoded_path = str(bm_info.get("path") or "")
+            if not name and decoded_path:
+                name = Path(decoded_path.replace("file://", "")).name
             rows.append(
                 {
+                    "來源App清單": section_key,
+                    "項目名稱": str(name),
+                    "推測路徑或URL": decoded_path,
+                    "檔案建立時間_UTC": bm_info.get("file_created_utc"),
+                    "清單修改時間_UTC": file_mtime_iso,
+                    "磁碟區": str(bm_info.get("volume") or ""),
+                    "Bookmark使用者": str(bm_info.get("username") or ""),
                     "清單檔案": f"{file_path.name} ({section_key})",
                     "序號": idx,
-                    "項目名稱": str(name),
-                    "推測路徑或URL": " | ".join(paths[:3]),
                     "UUID": str(item.get("UUID", "")),
-                    "清單修改時間_UTC": file_mtime_iso,
                     "來源檔案路徑": str(file_path),
                 }
             )
@@ -201,6 +331,7 @@ def read_shared_file_list(path: str | Path | None = None, max_files: int = 120) 
 
         any_readable = False
         first_permission_err: PermissionError | None = None
+        empty_count = 0
 
         for file_path in files[:max_files]:
             try:
@@ -214,13 +345,16 @@ def read_shared_file_list(path: str | Path | None = None, max_files: int = 120) 
                     if extracted:
                         rows.extend(extracted)
                     else:
-                        warnings.append(f"{file_path.name}: 已讀取但無可展開項目（可能為空清單或新格式）。")
+                        empty_count += 1
             except PermissionError as exc:
                 if first_permission_err is None:
                     first_permission_err = exc
                 warnings.append(f"{file_path.name}: 權限不足，已略過。")
             except Exception as exc:  # noqa: BLE001
                 warnings.append(f"{file_path.name}: 解析失敗 ({exc})")
+
+        if empty_count:
+            warnings.append(f"已略過 {empty_count} 個空清單檔案（無最近項目）。")
 
         if not any_readable and first_permission_err is not None:
             return build_error_result(desc, target_desc, first_permission_err, warnings=warnings)

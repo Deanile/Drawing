@@ -7,6 +7,7 @@ from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from core.models import FileCopyInfo, OSType, ReadResult, ScanResult, SourceDescriptor
 from core.security import get_permission_hint, probe_path_access
@@ -191,3 +192,51 @@ def format_utc_iso(dt: datetime | None) -> str | None:
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
     return dt.astimezone(timezone.utc).isoformat()
+
+
+def format_human_size(size_bytes: int | float | str | None) -> str:
+    """Format a byte count into a human-readable string (B/KB/MB/GB/TB)."""
+    if size_bytes is None or size_bytes == "":
+        return ""
+    try:
+        size = float(size_bytes)
+    except (TypeError, ValueError):
+        return ""
+    if size < 0:
+        return ""
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if size < 1024 or unit == "TB":
+            return f"{int(size)} B" if unit == "B" else f"{size:.2f} {unit}"
+        size /= 1024
+    return ""
+
+
+def extract_domain(url_or_text: str | None) -> str:
+    """Extract lowercase hostname/netloc from a URL (or pipe-separated URLs)."""
+    if not url_or_text:
+        return ""
+    first = str(url_or_text).split(" | ")[0].strip()
+    if not first:
+        return ""
+    try:
+        parsed = urlparse(first)
+        if parsed.netloc:
+            return parsed.netloc.lower()
+        if parsed.scheme == "file":
+            return "local file"
+    except ValueError:
+        return ""
+    return ""
+
+
+def short_bundle_name(bundle_id: str | None) -> str:
+    """Turn a reverse-DNS bundle ID (e.g. ``com.apple.Safari``) into a readable label."""
+    if not bundle_id:
+        return ""
+    text = str(bundle_id).strip()
+    if "." not in text or "/" in text or "\\" in text:
+        return text
+    parts = [p for p in text.split(".") if p]
+    if len(parts) >= 2:
+        return parts[-1]
+    return text

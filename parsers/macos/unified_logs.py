@@ -6,12 +6,48 @@ import json
 import re
 import shutil
 import subprocess
+from collections import deque
+from datetime import datetime, timezone
 from typing import Any
 
 from core.models import ReadResult, ScanResult, SourceDescriptor
-from parsers.common import build_error_result, build_ok_result
+from parsers.common import build_error_result, build_ok_result, format_utc_iso
 
 _ALLOWED_LAST_RE = re.compile(r"^\d+[smhd]$")
+
+# Hardcoded safe predicates focusing on actionable events instead of drowning
+# in kernel Wi-Fi p2p and bluetoothd audio chatter.
+_PREDICATE_MODES: dict[str, str | None] = {
+    "security": (
+        '(messageType == error OR messageType == fault) OR '
+        'process IN {"sudo", "sshd", "loginwindow", "authd", "securityd", "tccd", "syspolicyd", "Installer", "installer"} OR '
+        '(subsystem == "com.apple.TCC" OR subsystem == "com.apple.securityd")'
+    ),
+    "errors": "(messageType == error OR messageType == fault)",
+    "all": None,
+}
+
+_MODE_LABELS: dict[str, str] = {
+    "security": "安全/權限/錯誤事件",
+    "errors": "僅 Error / Fault",
+    "all": "全部（未篩選）",
+}
+
+
+def _parse_log_timestamp_utc(raw_ts: str) -> str | None:
+    if not raw_ts:
+        return None
+    text = raw_ts.strip()
+    # macOS log show ndjson example: "2026-12-19 17:10:02.123456+0800"
+    for fmt in ("%Y-%m-%d %H:%M:%S.%f%z", "%Y-%m-%d %H:%M:%S%z", "%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S"):
+        try:
+            dt = datetime.strptime(text, fmt)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return format_utc_iso(dt)
+        except ValueError:
+            continue
+    return None
 
 
 def get_source_descriptor() -> SourceDescriptor:
@@ -20,7 +56,7 @@ def get_source_descriptor() -> SourceDescriptor:
         os_type="macos",
         source_id="macos_unified_logs",
         name="Unified Logs (log show 系統日誌)",
-        description="透過 macOS 內建唯讀指令 log show 查詢近期系統日誌（預設最近 15 分鐘）。",
+        description="透過 macOS 內建唯讀指令 log show 查詢近期系統日誌（預設聚焦安全/權限/錯誤事件）。",
         default_paths=["/var/db/diagnostics"],
         supported_formats=["log show", ".tracev3"],
         requires_full_disk_access=False,

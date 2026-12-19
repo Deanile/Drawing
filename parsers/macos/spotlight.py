@@ -2,28 +2,68 @@
 
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from core.models import ReadResult, ScanResult, SourceDescriptor
 from core.security import probe_path_access
-from parsers.common import build_error_result, build_ok_result
+from parsers.common import (
+    build_error_result,
+    build_ok_result,
+    extract_domain,
+    format_human_size,
+    format_utc_iso,
+)
+
+_UNICODE_ESCAPE_RE = re.compile(r"\\U([0-9a-fA-F]{4})")
 
 _KEY_LABELS: dict[str, str] = {
     "kMDItemFSName": "檔名",
     "kMDItemKind": "類型",
     "kMDItemContentType": "UTI類型",
     "kMDItemFSSize": "大小_Bytes",
-    "kMDItemLastUsedDate": "最後開啟時間",
-    "kMDItemContentCreationDate": "建立時間",
-    "kMDItemContentModificationDate": "修改時間",
-    "kMDItemDateAdded": "加入時間",
+    "kMDItemLastUsedDate": "最後開啟時間_UTC",
+    "kMDItemContentCreationDate": "建立時間_UTC",
+    "kMDItemContentModificationDate": "修改時間_UTC",
+    "kMDItemDateAdded": "加入時間_UTC",
     "kMDItemWhereFroms": "下載來源URL",
     "kMDItemAuthors": "作者",
     "kMDItemCreator": "建立程式",
 }
+
+_DATE_KEYS = {
+    "kMDItemLastUsedDate",
+    "kMDItemContentCreationDate",
+    "kMDItemContentModificationDate",
+    "kMDItemDateAdded",
+}
+
+
+def _clean_mdls_value(key: str, raw_val: str) -> str:
+    """Strip surrounding quotes, decode ``\\Uxxxx`` escapes, and normalize timestamps."""
+    text = raw_val.strip()
+    if not text:
+        return ""
+    if " | " in text and key == "kMDItemWhereFroms":
+        parts = [_clean_mdls_value(key, part) for part in text.split(" | ")]
+        return " | ".join(p for p in parts if p)
+    if len(text) >= 2 and text[0] == '"' and text[-1] == '"':
+        text = text[1:-1]
+    text = _UNICODE_ESCAPE_RE.sub(lambda m: chr(int(m.group(1), 16)), text)
+    if key in _DATE_KEYS:
+        for fmt in ("%Y-%m-%d %H:%M:%S %z", "%Y-%m-%d %H:%M:%S"):
+            try:
+                dt = datetime.strptime(text, fmt)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                return format_utc_iso(dt) or text
+            except ValueError:
+                continue
+    return text
 
 
 def get_source_descriptor() -> SourceDescriptor:

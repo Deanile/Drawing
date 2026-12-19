@@ -22,6 +22,60 @@ _AUTH_VALUE_MAP = {
     3: "有限授權 (Limited)",
 }
 
+_AUTH_REASON_MAP = {
+    0: "無 (None)",
+    1: "錯誤 (Error)",
+    2: "使用者同意 (User Consent)",
+    3: "使用者設定 (User Set)",
+    4: "系統設定 (System Set)",
+    5: "服務政策 (Service Policy)",
+    6: "MDM 政策 (MDM Policy)",
+    7: "服務覆寫政策 (Override Policy)",
+    8: "缺少使用說明 (Missing Usage String)",
+    9: "提示逾時 (Prompt Timeout)",
+    10: "預先授權 (Preflight Unknown)",
+    11: "授權預設允許 (Entitled)",
+    12: "App 類型政策 (App Type Policy)",
+}
+
+_CLIENT_TYPE_MAP = {
+    0: "App Bundle ID",
+    1: "執行檔路徑",
+}
+
+_SERVICE_LABELS = {
+    "kTCCServiceSystemPolicyAllFiles": "完全磁碟取用權 (Full Disk Access)",
+    "kTCCServiceSystemPolicyDesktopFolder": "桌面資料夾",
+    "kTCCServiceSystemPolicyDocumentsFolder": "文件資料夾",
+    "kTCCServiceSystemPolicyDownloadsFolder": "下載項目資料夾",
+    "kTCCServiceSystemPolicyRemovableVolumes": "卸除式磁碟區",
+    "kTCCServiceSystemPolicyNetworkVolumes": "網路磁碟區",
+    "kTCCServiceSystemPolicySysAdminFiles": "系統管理檔案",
+    "kTCCServiceSystemPolicyAppBundles": "App 管理",
+    "kTCCServiceSystemPolicyAppData": "其他 App 資料",
+    "kTCCServiceAccessibility": "輔助使用 (Accessibility)",
+    "kTCCServiceScreenCapture": "螢幕錄製 (Screen Recording)",
+    "kTCCServiceListenEvent": "輸入監控 (Input Monitoring)",
+    "kTCCServicePostEvent": "事件傳送 (Post Event)",
+    "kTCCServiceCamera": "相機 (Camera)",
+    "kTCCServiceMicrophone": "麥克風 (Microphone)",
+    "kTCCServiceAddressBook": "聯絡人 (Contacts)",
+    "kTCCServiceCalendar": "行事曆 (Calendar)",
+    "kTCCServiceReminders": "提醒事項 (Reminders)",
+    "kTCCServicePhotos": "照片 (Photos)",
+    "kTCCServiceMediaLibrary": "媒體資料庫",
+    "kTCCServiceBluetoothAlways": "藍牙",
+    "kTCCServiceAppleEvents": "自動化控制 (AppleEvents)",
+    "kTCCServiceDeveloperTool": "開發者工具",
+    "kTCCServiceLiverpool": "iCloud 資料",
+    "kTCCServiceUbiquity": "iCloud Drive",
+    "kTCCServiceFileProviderDomain": "檔案提供者網域",
+    "kTCCServiceFocusStatus": "專注模式狀態",
+    "kTCCServiceLocalNetwork": "區域網路",
+    "kTCCServiceEndpointSecurityClient": "端點安全用戶端",
+    "kTCCServiceSpeechRecognition": "語音辨識",
+}
+
 
 def get_source_descriptor() -> SourceDescriptor:
     """Return descriptor metadata for macOS ``TCC.db``."""
@@ -90,16 +144,33 @@ def _read_single_tcc(db_path: Path, scope_label: str, limit: int) -> tuple[list[
             else:
                 status_text = ""
 
+            raw_service = r["service"] or ""
+            raw_client_type = r["client_type"]
+            raw_auth_reason = r["auth_reason"]
+            client_type_label = (
+                _CLIENT_TYPE_MAP.get(int(raw_client_type), f"代碼 {raw_client_type}")
+                if raw_client_type is not None
+                else ""
+            )
+            auth_reason_label = (
+                _AUTH_REASON_MAP.get(int(raw_auth_reason), f"代碼 {raw_auth_reason}")
+                if raw_auth_reason is not None
+                else ""
+            )
+
             rows.append(
                 {
                     "層級": scope_label,
                     "最後修改時間_UTC": mod_utc,
-                    "授權服務": r["service"] or "",
-                    "應用程式_Client": r["client"] or "",
+                    "服務名稱": _SERVICE_LABELS.get(raw_service, raw_service),
                     "授權狀態": status_text,
-                    "Client類型": r["client_type"],
-                    "授權原因代碼": r["auth_reason"],
+                    "應用程式_Client": r["client"] or "",
+                    "授權原因": auth_reason_label,
+                    "Client類型說明": client_type_label,
                     "提示次數": r["prompt_count"],
+                    "授權服務": raw_service,
+                    "Client類型": raw_client_type,
+                    "授權原因代碼": raw_auth_reason,
                     "原始Epoch時間": raw_mod,
                     "來源資料庫": str(db_path),
                 }

@@ -6,12 +6,15 @@ import plistlib
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from core.models import ReadResult, ScanResult, SourceDescriptor
 from core.security import coredata_to_utc, open_file_readonly_safe, open_sqlite_readonly_safe
 from parsers.common import (
     build_error_result,
     build_ok_result,
+    extract_domain,
+    format_human_size,
     format_utc_iso,
     scan_candidate_paths,
 )

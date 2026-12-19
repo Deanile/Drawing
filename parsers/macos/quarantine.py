@@ -41,6 +41,17 @@ def scan_default_paths() -> ScanResult:
     return scan_candidate_paths(desc, [Path(p) for p in desc.default_paths])
 
 
+_TYPE_NUMBER_LABELS: dict[int, str] = {
+    0: "網頁下載 (Web Download)",
+    1: "電子郵件附件 (Email Attachment)",
+    2: "即時通訊附件 (IM Attachment)",
+    3: "行事曆事件 (Calendar)",
+    4: "其他附件 (Other Attachment)",
+    5: "書籤 (Bookmark)",
+    6: "AirDrop / 共享 (Sharing)",
+}
+
+
 def read_quarantine(path: str | Path | None = None, limit: int = 2000) -> ReadResult:
     """Read macOS ``QuarantineEventsV2`` into native columns: 時間 / 來源網址 / 來源App / 檔案或發送者."""
     desc = get_source_descriptor()
@@ -91,9 +102,20 @@ def read_quarantine(path: str | Path | None = None, limit: int = 2000) -> ReadRe
             """
             raw_rows = conn.execute(sql, (safe_limit,)).fetchall()
             rows: list[dict[str, Any]] = []
+            url_filled = 0
             for r in raw_rows:
                 raw_ts = r["LSQuarantineTimeStamp"]
                 ts_utc = format_utc_iso(coredata_to_utc(raw_ts)) if raw_ts is not None else None
+                origin_url = r["LSQuarantineOriginURLString"] or ""
+                data_url = r["LSQuarantineDataURLString"] or ""
+                if origin_url or data_url:
+                    url_filled += 1
+                type_num = r["LSQuarantineTypeNumber"]
+                type_label = (
+                    _TYPE_NUMBER_LABELS.get(int(type_num), f"未知類型 ({type_num})")
+                    if type_num is not None
+                    else ""
+                )
                 sender_parts = [
                     str(v)
                     for v in (r["LSQuarantineSenderName"], r["LSQuarantineSenderAddress"])
@@ -103,19 +125,29 @@ def read_quarantine(path: str | Path | None = None, limit: int = 2000) -> ReadRe
                 rows.append(
                     {
                         "時間_UTC": ts_utc,
-                        "來源網址": r["LSQuarantineOriginURLString"] or "",
-                        "下載網址": r["LSQuarantineDataURLString"] or "",
                         "來源App": r["LSQuarantineAgentName"] or r["LSQuarantineAgentBundleIdentifier"] or "",
-                        "來源App_BundleID": r["LSQuarantineAgentBundleIdentifier"] or "",
+                        "類型": type_label,
+                        "來源網址": origin_url,
+                        "下載網址": data_url,
                         "檔案或發送者": file_or_sender,
+                        "來源App_BundleID": r["LSQuarantineAgentBundleIdentifier"] or "",
                         "發送者名稱": r["LSQuarantineSenderName"] or "",
                         "發送者地址": r["LSQuarantineSenderAddress"] or "",
                         "來源標題": r["LSQuarantineOriginTitle"] or "",
-                        "類型代碼": r["LSQuarantineTypeNumber"],
+                        "類型代碼": type_num,
                         "事件UUID": r["LSQuarantineEventIdentifier"],
                         "原始CoreData時間": raw_ts,
                     }
                 )
-            return build_ok_result(desc, target, rows, copy_info=copy_info)
+            warnings: list[str] = []
+            if rows and url_filled == 0:
+                warnings.append(
+                    "注意：目前資料庫中的所有紀錄皆不含來源網址/下載網址（新版 macOS 與 Firefox 常會清空 URL 欄位，僅保留 Agent 與類型）。若需查詢實際下載網址，建議切換至「Spotlight / mdls」檢視檔案的 kMDItemWhereFroms。"
+                )
+            elif rows and url_filled < len(rows) * 0.2:
+                warnings.append(
+                    f"僅 {url_filled}/{len(rows)} 筆紀錄含有來源或下載網址；可勾選「僅顯示含網址紀錄」快速篩選。"
+                )
+            return build_ok_result(desc, target, rows, warnings=warnings, copy_info=copy_info)
     except Exception as exc:  # noqa: BLE001
         return build_error_result(desc, target, exc)
