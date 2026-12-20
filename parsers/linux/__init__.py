@@ -9,6 +9,11 @@ from typing import Any
 from core.models import ReadResult, ScanResult, SourceDescriptor
 from core.security import open_file_readonly_safe
 from parsers.common import build_error_result, build_ok_result, scan_candidate_paths
+from parsers.linux.fish_history import (
+    get_source_descriptor as get_fish_history_descriptor,
+    read_fish_history,
+    scan_default_paths as scan_fish_history_default_paths,
+)
 from parsers.linux_parser import parse_linux_auth_log, parse_linux_shell_history
 
 
@@ -147,10 +152,16 @@ LINUX_SOURCE_REGISTRY: dict[
         scan_shell_history_default_paths,
         read_shell_history,
     ),
+    "linux_fish_history": (
+        get_fish_history_descriptor,
+        scan_fish_history_default_paths,
+        read_fish_history,
+    ),
 }
 
 __all__ = [
     "LINUX_SOURCE_REGISTRY",
+    "read_fish_history",
     "read_auth_log",
     "read_shell_history",
 ]

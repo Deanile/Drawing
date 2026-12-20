@@ -63,6 +63,7 @@ def _clean_mdls_value(key: str, raw_val: str) -> str:
                 return format_utc_iso(dt) or text
             except ValueError:
                 continue
+        return ""
     return text
 
 
@@ -242,7 +243,17 @@ def read_spotlight(
             parsed = _parse_mdls_output(proc.stdout)
             row: dict[str, Any] = {"檔案路徑": str(file_path)}
             for md_key, label in _KEY_LABELS.items():
-                row[label] = parsed.get(md_key, "")
+                raw_value = parsed.get(md_key, "")
+                cleaned_value = _clean_mdls_value(md_key, raw_value)
+                if md_key in _DATE_KEYS:
+                    raw_label = f"{label.removesuffix('_UTC')}_原始"
+                    row[raw_label] = raw_value
+                    row[label] = cleaned_value or None
+                else:
+                    row[label] = cleaned_value
+
+            row["大小_易讀"] = format_human_size(row.get("大小_Bytes")) or None
+            row["下載來源網域"] = extract_domain(row.get("下載來源URL"))
             rows.append(row)
 
         return build_ok_result(desc, target_label, rows, warnings=warnings)

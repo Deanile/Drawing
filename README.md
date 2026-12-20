@@ -49,6 +49,9 @@
 | --- | --- | --- |
 | `auth.log` / `secure` | `/var/log/auth.log`、`/var/log/secure` | SSH 登入與 sudo 紀錄解析 |
 | Shell History | `~/.zsh_history`、`~/.bash_history` | Zsh / Bash 歷史指令與時間戳解析 |
+| Fish History | `$XDG_DATA_HOME/fish/fish_history`（預設 `~/.local/share/fish/fish_history`） | 唯讀解析指令、時間戳、關聯路徑與 Fish 跳脫格式 |
+
+Fish history 會保留完整命令，可能包含密碼、Token 或其他敏感參數；資料只在本機讀取，PII 遮罩不保證能識別命令內的所有秘密。
 
 ## 快速開始
 

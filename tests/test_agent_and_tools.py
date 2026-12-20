@@ -11,7 +11,7 @@ from streamlit.testing.v1 import AppTest
 
 from agent.investigator import ForensicInvestigator
 from agent.tools import ForensicToolkit, get_openai_tools_schema
-from core.models import EvidenceMetadata, UnifiedEvent
+from core.models import EvidenceMetadata, ReadResult, UnifiedEvent
 from sample_data.generate_mock_db import generate_all_mock_evidence
 
 
@@ -362,7 +362,20 @@ def test_investigator_multi_turn_tool_calling_loop(tmp_path: Path) -> None:
     assert result.latest_report.title == "Mocked AI Investigation Report"
 
 
-def test_streamlit_app_smoke_render_and_local_scan() -> None:
+def test_streamlit_app_smoke_render_and_local_scan(monkeypatch) -> None:
+    def fake_scan_and_read(source_ids=None, os_type=None):
+        detected_os = os_type or "linux"
+        return detected_os, [
+            ReadResult(
+                source_id=source_id,
+                source_name=source_id,
+                os_type=detected_os,
+                status="empty",
+            )
+            for source_id in source_ids or []
+        ]
+
+    monkeypatch.setattr("core.scanner.scan_and_read_local_os", fake_scan_and_read)
     app_path = Path(__file__).resolve().parent.parent / "app.py"
     at = AppTest.from_file(str(app_path), default_timeout=20)
     at.run()

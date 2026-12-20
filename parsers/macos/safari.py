@@ -6,7 +6,6 @@ import plistlib
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
 
 from core.models import ReadResult, ScanResult, SourceDescriptor
 from core.security import coredata_to_utc, open_file_readonly_safe, open_sqlite_readonly_safe
@@ -116,12 +115,14 @@ def read_safari_history(path: str | Path | None = None, limit: int = 2000) -> Re
             for r in raw_rows:
                 raw_ts = r["visit_time"]
                 ts_utc = format_utc_iso(coredata_to_utc(raw_ts)) if raw_ts is not None else None
+                url = r["url"] or ""
                 rows.append(
                     {
                         "造訪時間_UTC": ts_utc,
-                        "網址": r["url"] or "",
+                        "網址": url,
                         "標題": r["title"] or "",
                         "網域": r["domain_expansion"] or "",
+                        "網址網域": extract_domain(url),
                         "造訪次數": r["visit_count"],
                         "載入成功": r["load_successful"],
                         "原始CoreData時間": raw_ts,
@@ -154,14 +155,20 @@ def read_safari_downloads(path: str | Path | None = None) -> ReadResult:
         for entry in history:
             if not isinstance(entry, dict):
                 continue
+            download_url = entry.get("DownloadEntryURL", "")
+            downloaded_bytes = entry.get("DownloadEntryProgressBytesSoFar")
+            total_bytes = entry.get("DownloadEntryProgressTotalToLoad")
             rows.append(
                 {
                     "下載完成時間_UTC": _fmt_plist_date(entry.get("DownloadEntryDateFinishedKey")),
                     "開始時間_UTC": _fmt_plist_date(entry.get("DownloadEntryDateAddedKey")),
-                    "下載網址": entry.get("DownloadEntryURL", ""),
+                    "下載網址": download_url,
+                    "下載來源網域": extract_domain(str(download_url)) if download_url else "",
                     "本機儲存路徑": entry.get("DownloadEntryPath", ""),
-                    "已下載Bytes": entry.get("DownloadEntryProgressBytesSoFar"),
-                    "總大小Bytes": entry.get("DownloadEntryProgressTotalToLoad"),
+                    "已下載Bytes": downloaded_bytes,
+                    "已下載大小": format_human_size(downloaded_bytes) or None,
+                    "總大小Bytes": total_bytes,
+                    "總大小": format_human_size(total_bytes) or None,
                     "識別碼": entry.get("DownloadEntryIdentifier", ""),
                 }
             )

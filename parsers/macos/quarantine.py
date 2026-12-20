@@ -146,7 +146,7 @@ def read_quarantine(path: str | Path | None = None, limit: int = 2000) -> ReadRe
                 )
             elif rows and url_filled < len(rows) * 0.2:
                 warnings.append(
-                    f"僅 {url_filled}/{len(rows)} 筆紀錄含有來源或下載網址；可勾選「僅顯示含網址紀錄」快速篩選。"
+                    f"僅 {url_filled}/{len(rows)} 筆紀錄含有來源或下載網址；可在本分頁的關鍵字篩選中輸入網址或網域來篩選。"
                 )
             return build_ok_result(desc, target, rows, warnings=warnings, copy_info=copy_info)
     except Exception as exc:  # noqa: BLE001

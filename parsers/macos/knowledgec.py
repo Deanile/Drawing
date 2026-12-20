@@ -12,6 +12,7 @@ from parsers.common import (
     build_ok_result,
     format_utc_iso,
     scan_candidate_paths,
+    short_bundle_name,
 )
 
 
@@ -129,7 +130,8 @@ def _build_summary(
 
     if stream in ("/app/usage", "/app/inFocus"):
         dur_str = f"（{_format_duration(duration_sec)}）" if duration_sec is not None else ""
-        return f"使用 {value_str or '(未知 App)'}{dur_str}", "", battery_text
+        app_name = short_bundle_name(str(value_str)) if value_str else "(未知 App)"
+        return f"使用 {app_name}{dur_str}", "", battery_text
     if stream == "/display/isBacklit":
         state = "螢幕開啟" if value_int == 1 else ("螢幕關閉" if value_int == 0 else str(value_int))
         dur_str = f"（{_format_duration(duration_sec)}）" if duration_sec is not None else ""
@@ -152,7 +154,8 @@ def _build_summary(
         return ("正在播放：" + " - ".join(parts)) if parts else f"媒體：{value_str or ''}", "", battery_text
     if stream == "/app/mediaUsage":
         dur_str = f"（{_format_duration(duration_sec)}）" if duration_sec is not None else ""
-        return f"媒體 App：{value_str or ''}{dur_str}", "", battery_text
+        app_name = short_bundle_name(str(value_str)) if value_str else ""
+        return f"媒體 App：{app_name}{dur_str}", "", battery_text
     if url:
         return f"{title or url}", str(url), battery_text
     return str(value_str or value_int or ""), "", battery_text

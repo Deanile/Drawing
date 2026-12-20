@@ -6,14 +6,16 @@ import json
 import re
 import shutil
 import subprocess
-from collections import deque
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Literal
 
 from core.models import ReadResult, ScanResult, SourceDescriptor
 from parsers.common import build_error_result, build_ok_result, format_utc_iso
 
 _ALLOWED_LAST_RE = re.compile(r"^\d+[smhd]$")
+_ALLOWED_PROCESS_RE = re.compile(r"[A-Za-z0-9._ -]{1,128}")
+
+FilterMode = Literal["security", "errors", "all"]
 
 # Hardcoded safe predicates focusing on actionable events instead of drowning
 # in kernel Wi-Fi p2p and bluetoothd audio chatter.
@@ -92,8 +94,16 @@ def read_unified_logs(
     last_window: str = "15m",
     limit: int = 300,
     process_filter: str | None = None,
+    filter_mode: FilterMode = "security",
 ) -> ReadResult:
-    """Query recent macOS Unified Logs with strictly validated parameters and no ``shell=True``."""
+    """Query recent Unified Logs with an allowlisted predicate and no ``shell=True``.
+
+    Args:
+        last_window: Relative time window accepted by ``log show`` (for example ``15m``).
+        limit: Maximum number of parsed rows to return.
+        process_filter: Optional process name restricted to safe filename-like characters.
+        filter_mode: ``security`` (default), ``errors``, or ``all``.
+    """
     desc = get_source_descriptor()
     log_bin = shutil.which("log")
     if log_bin is None:
@@ -112,12 +122,33 @@ def read_unified_logs(
             f"無效的時間範圍參數：{window}（僅允許如 10m、1h、1d）。",
         )
 
+    mode = str(filter_mode)
+    if mode not in _PREDICATE_MODES:
+        allowed = "、".join(
+            f"{key}（{label}）" for key, label in _MODE_LABELS.items()
+        )
+        return build_error_result(desc, log_bin, f"無效的日誌篩選模式：{mode}；可用模式：{allowed}。")
+
     safe_limit = max(1, min(int(limit), 2000))
     cmd = [log_bin, "show", "--last", window, "--style", "ndjson"]
+    predicates: list[str] = []
+    base_predicate = _PREDICATE_MODES[mode]
+    if base_predicate:
+        predicates.append(f"({base_predicate})")
+
     if process_filter:
-        clean_proc = re.sub(r"[^A-Za-z0-9._\- ]", "", process_filter).strip()
+        clean_proc = process_filter.strip()
+        if clean_proc and not _ALLOWED_PROCESS_RE.fullmatch(clean_proc):
+            return build_error_result(
+                desc,
+                log_bin,
+                "無效的程序篩選值；僅允許英數字、空格、點、底線與連字號。",
+            )
         if clean_proc:
-            cmd.extend(["--predicate", f'process == "{clean_proc}"'])
+            predicates.append(f'process == "{clean_proc}"')
+
+    if predicates:
+        cmd.extend(["--predicate", " AND ".join(predicates)])
 
     try:
         proc = subprocess.run(
@@ -138,6 +169,7 @@ def read_unified_logs(
 
         rows: list[dict[str, Any]] = []
         warnings: list[str] = []
+        invalid_timestamp_count = 0
         lines = proc.stdout.splitlines()
         for line in lines:
             text = line.strip()
@@ -147,12 +179,18 @@ def read_unified_logs(
                 entry = json.loads(text)
             except json.JSONDecodeError:
                 continue
+            raw_timestamp = entry.get("timestamp")
+            timestamp_utc = _parse_log_timestamp_utc(str(raw_timestamp or ""))
+            if raw_timestamp and timestamp_utc is None:
+                invalid_timestamp_count += 1
+            process_image = entry.get("processImagePath")
             rows.append(
                 {
-                    "時間": entry.get("timestamp", ""),
+                    "時間_UTC": timestamp_utc,
+                    "原始時間": raw_timestamp,
                     "層級": entry.get("messageType", ""),
-                    "程序": entry.get("processImagePath", "").rsplit("/", 1)[-1]
-                    if entry.get("processImagePath")
+                    "程序": str(process_image).rsplit("/", 1)[-1]
+                    if process_image
                     else "",
                     "PID": entry.get("processID"),
                     "Subsystem": entry.get("subsystem", ""),
@@ -164,7 +202,16 @@ def read_unified_logs(
                 warnings.append(f"已達顯示上限 {safe_limit} 筆（可縮小時間範圍）。")
                 break
 
-        return build_ok_result(desc, f"{log_bin} show --last {window}", rows, warnings=warnings)
+        if invalid_timestamp_count:
+            warnings.append(
+                f"{invalid_timestamp_count} 筆日誌的原始時間無法轉換為 UTC，已保留原始值。"
+            )
+        return build_ok_result(
+            desc,
+            f"{log_bin} show --last {window}（篩選：{_MODE_LABELS[mode]}）",
+            rows,
+            warnings=warnings,
+        )
     except subprocess.TimeoutExpired:
         return build_error_result(desc, log_bin, "log show 查詢逾時（20 秒），請縮短時間範圍。")
     except Exception as exc:  # noqa: BLE001
