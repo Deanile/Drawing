@@ -28,7 +28,7 @@
 | Safari `Downloads.plist` | `~/Library/Safari/Downloads.plist` | Full Disk Access | 內建 `plistlib` |
 | `TCC.db` | `/Library/Application Support/com.apple.TCC/TCC.db`、`~/Library/Application Support/com.apple.TCC/TCC.db` | Full Disk Access | 內建 `sqlite3`（動態偵測欄位，相容多版 macOS） |
 | Unified Logs | `/var/db/diagnostics`（透過 `log show` 查詢） | 一般 / 視系統設定 | 唯讀系統指令 `log show --style ndjson` |
-| FSEvents / Biome SEGB | `/.fseventsd`、`~/Library/Biome` | Full Disk Access | Phase 3 實驗性預留（僅偵測路徑與權限） |
+| FSEvents / Biome SEGB | `/.fseventsd`、`/System/Volumes/Data/.fseventsd`、`~/Library/Biome`、`/private/var/db/biome` | Full Disk Access | 實驗性唯讀解析（標準庫）：FSEvents DLS 1SLD/2SLD/3SLD（多成員 GZIP）與 Biome SEGB v1/v2（CRC32 + 無 schema Protobuf 動態解碼，保留 `Payload_Hex`） |
 
 ### Windows（`parsers/windows/`）
 

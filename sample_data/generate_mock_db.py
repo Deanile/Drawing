@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import gzip
 import json
 import sqlite3
+import struct
 import sys
+import zlib
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -355,6 +358,267 @@ def _create_mock_linux_logs(auth_log_path: Path, zsh_history_path: Path) -> tupl
     ]
     zsh_history_path.write_text("\n".join(zsh_lines) + "\n", encoding="utf-8")
     return auth_log_path, zsh_history_path
+
+
+def _pb_varint(value: int) -> bytes:
+    """Encode an unsigned integer as a protobuf base-128 varint."""
+    out = bytearray()
+    while True:
+        byte = value & 0x7F
+        value >>= 7
+        if value:
+            out.append(byte | 0x80)
+        else:
+            out.append(byte)
+            return bytes(out)
+
+
+def _pb_len_field(field_number: int, payload: bytes) -> bytes:
+    return _pb_varint((field_number << 3) | 2) + _pb_varint(len(payload)) + payload
+
+
+def _pb_double_field(field_number: int, value: float) -> bytes:
+    return _pb_varint((field_number << 3) | 1) + struct.pack("<d", value)
+
+
+def _pb_varint_field(field_number: int, value: int) -> bytes:
+    return _pb_varint(field_number << 3) + _pb_varint(value)
+
+
+def build_mock_biome_payload(
+    stream: str,
+    start_dt: datetime,
+    end_dt: datetime,
+    *,
+    bundle_id: str = "com.tinyspeck.chatlyio",
+    title: str = "Slack",
+    url: str | None = None,
+    written_dt: datetime | None = None,
+) -> bytes:
+    """Build a representative Apple Biome protobuf payload for tests."""
+    start_cocoa = _to_coredata(start_dt)
+    end_cocoa = _to_coredata(end_dt)
+    written_cocoa = _to_coredata(written_dt or end_dt)
+    nested_app = _pb_len_field(3, bundle_id.encode("utf-8"))
+    metadata_title = _pb_len_field(2, _pb_len_field(3, title.encode("utf-8")))
+    metadata_title += _pb_varint_field(3, 2000)
+    parts = [
+        _pb_len_field(1, stream.encode("utf-8")),
+        _pb_double_field(2, start_cocoa),
+        _pb_double_field(3, end_cocoa),
+        _pb_len_field(4, nested_app),
+        _pb_len_field(5, b"FFE90A50-368B-42A5-B888-AA6ECC6668B3"),
+        _pb_len_field(7, metadata_title),
+        _pb_double_field(8, written_cocoa),
+        _pb_varint_field(10, (1 << 64) - 18000),
+    ]
+    if url:
+        parts.append(_pb_len_field(9, url.encode("utf-8")))
+    return b"".join(parts)
+
+
+def build_mock_segb_v1(
+    records: list[tuple[int, bytes, float, float]],
+) -> bytes:
+    """Build a minimal SEGB v1 container.
+
+    Args:
+        records: List of ``(state, payload, cocoa_ts1, cocoa_ts2)`` tuples.
+    """
+    body = bytearray()
+    end_of_data = 56
+    for state, payload, ts1, ts2 in records:
+        crc = zlib.crc32(payload) & 0xFFFFFFFF
+        body.extend(struct.pack("<iiddIi", len(payload), state, ts1, ts2, crc, 0))
+        body.extend(payload)
+        end_of_data = 56 + len(body)
+        padding = (-len(body)) % 8
+        body.extend(b"\x00" * padding)
+    header = bytearray(56)
+    struct.pack_into("<I", header, 0, end_of_data)
+    header[52:56] = b"SEGB"
+    return bytes(header) + bytes(body)
+
+
+def build_mock_segb_v2(
+    records: list[tuple[int, bytes, float]],
+    *,
+    creation_ts: float,
+    file_size: int = 1024,
+) -> bytes:
+    """Build a minimal SEGB v2 container with trailer entries.
+
+    Args:
+        records: List of ``(state, payload, cocoa_creation_ts)`` tuples.
+        creation_ts: Cocoa timestamp stored in the 32-byte file header.
+        file_size: Total container size (padded with zeros before the trailer).
+    """
+    body = bytearray()
+    trailer_entries: list[tuple[int, int, float]] = []
+    for state, payload, ts in records:
+        crc = zlib.crc32(payload) & 0xFFFFFFFF
+        body.extend(struct.pack("<Ii", crc, 0))
+        body.extend(payload)
+        trailer_entries.append((len(body), state, ts))
+        body.extend(b"\x00" * ((-len(body)) % 4))
+
+    header = struct.pack("<4sid16s", b"SEGB", len(records), creation_ts, b"\x00" * 16)
+    trailer = b"".join(
+        struct.pack("<iid", end_offset, state, ts)
+        for end_offset, state, ts in trailer_entries
+    )
+    minimum_size = len(header) + len(body) + len(trailer) + 16
+    total_size = max(file_size, minimum_size)
+    padding = total_size - len(header) - len(body) - len(trailer)
+    return header + bytes(body) + (b"\x00" * padding) + trailer
+
+
+def build_mock_fsevents_page(
+    records: list[dict],
+    version: int = 2,
+) -> bytes:
+    """Build one DLS page (``1SLD``/``2SLD``/``3SLD``) for tests."""
+    if version not in (1, 2, 3):
+        raise ValueError("version must be 1, 2, or 3")
+    body = bytearray()
+    for record in records:
+        path_bytes = str(record["path"]).encode("utf-8") + b"\x00"
+        event_id = int(record["event_id"])
+        flags = int(record["flags"])
+        if version == 1:
+            tail = struct.pack("<QI", event_id, flags)
+        elif version == 2:
+            tail = struct.pack("<QIq", event_id, flags, int(record.get("node_id", 0)))
+        else:
+            tail = struct.pack(
+                "<QIqi",
+                event_id,
+                flags,
+                int(record.get("node_id", 0)),
+                int(record.get("uid", 0)),
+            )
+        body.extend(path_bytes)
+        body.extend(tail)
+    page_size = 12 + len(body)
+    header = f"{version}SLD".encode("ascii") + b"\x00" * 4 + struct.pack("<I", page_size)
+    return header + bytes(body)
+
+
+def build_mock_fsevents_log(
+    records: list[dict],
+    version: int = 2,
+    *,
+    compress: bool = True,
+    mtime: int = 1765750000,
+) -> bytes:
+    """Build a FSEvents log (GZIP by default) containing one DLS page."""
+    page = build_mock_fsevents_page(records, version=version)
+    if not compress:
+        return page
+    return gzip.compress(page, mtime=mtime)
+
+
+def generate_mock_fsevents_biome(output_dir: Path | None = None) -> dict[str, Path]:
+    """Generate mock FSEvents and Biome SEGB artifacts without touching existing mocks.
+
+    Returns:
+        Mapping of labels to generated paths (FSEvents directory, Biome root,
+        SEGB v1 file, and SEGB v2 file).
+    """
+    target_dir = Path(output_dir) if output_dir else Path(__file__).resolve().parent
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    fsevents_dir = target_dir / "mock_fseventsd"
+    fsevents_dir.mkdir(parents=True, exist_ok=True)
+    fsevents_log = fsevents_dir / "0000000000000001"
+    fsevents_log.write_bytes(
+        build_mock_fsevents_log(
+            [
+                {
+                    "path": "/Users/alice.lin/Documents/Q4_Financials.zip",
+                    "event_id": 700001,
+                    "flags": 0x00800000 | 0x00000001,
+                    "node_id": 123456,
+                },
+                {
+                    "path": "/Users/alice.lin/Library/Application Support/Telegram",
+                    "event_id": 700002,
+                    "flags": 0x01000000 | 0x00000002,
+                    "node_id": 123457,
+                },
+            ],
+            version=2,
+            compress=True,
+        )
+    )
+    (fsevents_dir / "fseventsd-uuid").write_text(
+        "6F1C2D9A-0000-4000-8000-000000000001", encoding="utf-8"
+    )
+
+    biome_root = target_dir / "mock_biome"
+    v1_path = (
+        biome_root
+        / "streams"
+        / "restricted"
+        / "_DKEvent.App.Install"
+        / "local"
+        / "725413380000000"
+    )
+    v1_path.parent.mkdir(parents=True, exist_ok=True)
+    start = datetime(2026, 12, 14, 18, 30, 0, tzinfo=timezone.utc)
+    end = start + timedelta(seconds=16)
+    payload_v1 = build_mock_biome_payload(
+        "/app/install",
+        start,
+        end,
+        bundle_id="com.tinyspeck.chatlyio",
+        title="Slack",
+        written_dt=end,
+    )
+    v1_bytes = build_mock_segb_v1(
+        [
+            (1, payload_v1, _to_coredata(start), _to_coredata(end)),
+            (3, b"", _to_coredata(end + timedelta(seconds=30)),
+             _to_coredata(end + timedelta(seconds=30))),
+        ]
+    )
+    v1_path.write_bytes(v1_bytes)
+
+    v2_path = (
+        biome_root
+        / "streams"
+        / "restricted"
+        / "_DKEvent.Safari.History"
+        / "local"
+        / "725413390000000"
+    )
+    v2_path.parent.mkdir(parents=True, exist_ok=True)
+    safari_start = datetime(2026, 12, 15, 1, 45, 0, tzinfo=timezone.utc)
+    safari_end = safari_start + timedelta(seconds=1)
+    payload_v2 = build_mock_biome_payload(
+        "/safari/history",
+        safari_start,
+        safari_end,
+        bundle_id="com.apple.Safari",
+        title="Quarterly Report",
+        url="https://intranet.corp.local/Q4",
+        written_dt=safari_end,
+    )
+    v2_bytes = build_mock_segb_v2(
+        [
+            (1, payload_v2, _to_coredata(safari_start)),
+        ],
+        creation_ts=_to_coredata(safari_start),
+        file_size=1024,
+    )
+    v2_path.write_bytes(v2_bytes)
+
+    return {
+        "macos_fsevents_dir": fsevents_dir,
+        "macos_biome_root": biome_root,
+        "macos_segb_v1": v1_path,
+        "macos_segb_v2": v2_path,
+    }
 
 
 def generate_all_mock_evidence(output_dir: Path | None = None) -> dict[str, Path]:

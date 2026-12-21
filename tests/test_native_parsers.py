@@ -625,10 +625,20 @@ def test_graceful_degradation_on_permission_error_and_missing_file(tmp_path: Pat
         assert "Full Disk Access" in (res_perm.error or "")
 
     # Auto-detect scanner must never crash regardless of OS permissions
-    detected_os, results = scan_and_read_local_os(source_ids=["macos_fsevents_biome"], os_type="macos")
+    detected_os, results = scan_and_read_local_os(
+        source_ids=["macos_knowledgec"], os_type="macos"
+    )
     assert detected_os == "macos"
     assert len(results) == 1
-    assert results[0].status == "unsupported"
+
+    # FSEvents / Biome SEGB is implemented as experimental; unsupported junk is handled gracefully
+    from parsers.macos import fsevents_biome
+
+    junk = tmp_path / "not_fsevents_or_segb.bin"
+    junk.write_bytes(b"plain unsupported bytes")
+    unsupported = fsevents_biome.read_fsevents_biome(junk)
+    assert unsupported.status == "unsupported"
+    assert unsupported.row_count == 0
 
     # Unknown source ID gracefully degrades
     unknown = read_native_source("nonexistent_source")
