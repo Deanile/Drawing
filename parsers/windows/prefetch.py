@@ -22,7 +22,10 @@ def get_source_descriptor() -> SourceDescriptor:
         os_type="windows",
         source_id="windows_prefetch",
         name="Prefetch 程式執行紀錄 (.pf)",
-        description="程式名稱、執行次數、最後執行時間、Prefetch 雜湊與格式版本。",
+        description=(
+            "每個 .pf 檔各列一筆，顯示檔名、程式名稱、執行次數、最後執行時間、"
+            "雜湊與格式版本；MAM 壓縮檔目前僅提供基本中繼資料。"
+        ),
         default_paths=[str(Path("C:\\") / "Windows" / "Prefetch")],
         supported_formats=[".pf"],
         requires_admin=True,
@@ -32,7 +35,10 @@ def get_source_descriptor() -> SourceDescriptor:
 def _discover_pf_files(root: Path) -> list[Path]:
     if not root.is_dir():
         return []
-    return sorted(root.glob("*.pf"))
+    return sorted(
+        (path for path in root.iterdir() if path.is_file() and path.suffix.casefold() == ".pf"),
+        key=lambda path: path.name.casefold(),
+    )
 
 
 def scan_default_paths() -> ScanResult:
@@ -103,36 +109,107 @@ def parse_prefetch_bytes(data: bytes, pf_path: Path) -> dict[str, Any]:
     }
 
 
-def read_prefetch(path: str | Path | None = None, max_files: int = 500) -> ReadResult:
-    """Read Windows Prefetch ``.pf`` file(s) into native columns: 程式名稱 / 執行次數 / 最後執行時間."""
+def _file_status_row(
+    pf_file: Path,
+    status: str,
+    error: str,
+    file_size: int | None = None,
+) -> dict[str, Any]:
+    """Keep an unreadable or malformed Prefetch file visible in the source table."""
+    return {
+        "檔名": pf_file.name,
+        "Prefetch檔案": str(pf_file),
+        "讀取狀態": status,
+        "程式名稱": None,
+        "執行次數": None,
+        "最後執行時間_UTC": None,
+        "Prefetch雜湊": None,
+        "格式版本": "未知",
+        "檔案大小_Bytes": file_size,
+        "備註": error,
+    }
+
+
+def read_prefetch(path: str | Path | None = None, max_files: int = 5000) -> ReadResult:
+    """Read Prefetch files, returning one table row per file including parse failures.
+
+    ``max_files`` bounds work when a user selects an arbitrary directory. Any files
+    beyond that limit are reported rather than silently omitted.
+    """
     desc = get_source_descriptor()
     target = Path(path) if path is not None else Path(desc.default_paths[0])
     warnings: list[str] = []
     rows: list[dict[str, Any]] = []
 
     try:
-        files = _discover_pf_files(target) if target.is_dir() else [target]
+        if target.is_dir():
+            files = _discover_pf_files(target)
+        else:
+            try:
+                target.stat()
+            except FileNotFoundError as exc:
+                return build_error_result(desc, target, exc)
+            files = [target]
         if not files:
             return build_error_result(
                 desc, target, FileNotFoundError(f"找不到任何 Prefetch .pf 檔案：{target}")
             )
 
+        safe_max_files = max(1, min(int(max_files), 5000))
+        selected_files = files[:safe_max_files]
+        if len(files) > len(selected_files):
+            warnings.append(
+                f"找到 {len(files)} 個 .pf 檔案；本次讀取前 {len(selected_files)} 個，"
+                f"另有 {len(files) - len(selected_files)} 個因 max_files 上限略過。"
+            )
+
         mam_count = 0
-        for pf_file in files[:max_files]:
+        parse_failure_count = 0
+        permission_failure_count = 0
+        disappeared_count = 0
+        for pf_file in selected_files:
             try:
-                with open_file_readonly_safe(pf_file) as (readable_path, _copy_info):
+                with open_file_readonly_safe(pf_file) as (readable_path, copy_info):
                     raw = readable_path.read_bytes()
                 parsed = parse_prefetch_bytes(raw, pf_file)
-                if "MAM" in str(parsed.get("格式版本", "")):
+                is_mam = "MAM" in str(parsed.get("格式版本", ""))
+                if is_mam:
                     mam_count += 1
+                    parsed["讀取狀態"] = "部分可讀"
+                else:
+                    parsed["讀取狀態"] = "成功"
+                parsed["檔名"] = pf_file.name
+                if copy_info is not None:
+                    warnings.append(f"{pf_file.name}: 已安全讀取暫存副本，原始檔未修改。")
                 rows.append(parsed)
+            except FileNotFoundError as exc:
+                disappeared_count += 1
+                warnings.append(f"{pf_file.name}: 讀取時檔案已不存在 ({exc})")
+                rows.append(_file_status_row(pf_file, "不存在", str(exc)))
             except PermissionError as exc:
+                permission_failure_count += 1
                 warnings.append(f"{pf_file.name}: 權限不足 ({exc})")
+                rows.append(_file_status_row(pf_file, "權限不足", str(exc)))
             except Exception as exc:  # noqa: BLE001
+                parse_failure_count += 1
                 warnings.append(f"{pf_file.name}: 解析失敗 ({exc})")
+                try:
+                    file_size = pf_file.stat().st_size
+                except OSError:
+                    file_size = None
+                rows.append(_file_status_row(pf_file, "解析失敗", str(exc), file_size))
 
         if mam_count:
-            warnings.append(f"偵測到 {mam_count} 份 Windows 10/11 MAM 壓縮 .pf 檔，已保留檔名與雜湊基本資訊。")
+            warnings.append(
+                f"偵測到 {mam_count} 份 Windows 10/11 MAM 壓縮 .pf 檔；"
+                "目前僅能顯示檔名、雜湊與壓縮大小等基本資訊。"
+            )
+        if parse_failure_count or permission_failure_count or disappeared_count:
+            warnings.append(
+                f"逐檔結果：{len(selected_files) - parse_failure_count - permission_failure_count - disappeared_count} 個可讀取，"
+                f"{parse_failure_count} 個解析失敗，{permission_failure_count} 個權限不足，"
+                f"{disappeared_count} 個讀取時已不存在。"
+            )
 
         rows.sort(key=lambda r: r.get("最後執行時間_UTC") or "", reverse=True)
         return build_ok_result(desc, target, rows, warnings=warnings)

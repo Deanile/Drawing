@@ -37,7 +37,7 @@
 | `ActivitiesCache.db` | `%LOCALAPPDATA%\ConnectedDevicesPlatform\<帳號>\ActivitiesCache.db` | 一般 | 內建 `sqlite3`（保留原始 AppId JSON 與 Payload） |
 | Recent 捷徑 (`.lnk`) | `%APPDATA%\Microsoft\Windows\Recent\` | 一般 | 純標準庫 `struct` 解析 MS-SHLLINK |
 | 資源回收筒 (`$I` / `$R`) | `C:\$Recycle.Bin\` | 系統管理員 | 純標準庫 `struct` 解析 `$I` v1/v2 並配對 `$R` |
-| Prefetch (`.pf`) | `C:\Windows\Prefetch\` | 系統管理員 | 純標準庫 `struct` 解析 SCCA v17/23/26/30（Win10/11 MAM 壓縮檔保留檔名與雜湊資訊） |
+| Prefetch (`.pf`) | `C:\Windows\Prefetch\` | 系統管理員 | 每個檔案各列一筆；解析 SCCA v17/23/26/30。MAM 壓縮檔僅保留基本中繼資料；預設最多讀取 5000 個，超出會警告 |
 | Jump Lists | `%APPDATA%\Microsoft\Windows\Recent\AutomaticDestinations\` | 一般 | 選用 `olefile` 展開串流；未安裝時列出檔案中繼資料 |
 | SRUM (`SRUDB.dat`) | `C:\Windows\System32\sru\SRUDB.dat` | 系統管理員 | 選用 `pyesedb`；未安裝時安全降級並回報標頭資訊 |
 | Event Logs (`.evtx`) | `C:\Windows\System32\winevt\Logs\` | 系統管理員 | 選用 `python-evtx`；未安裝時安全降級並提示安裝 |
@@ -69,7 +69,10 @@ uv run streamlit run app.py
 
 ### 介面操作重點
 - **側邊欄**：自動顯示偵測到的作業系統與權限提示；可勾選要掃描的來源後點擊「**一鍵掃描本機原生紀錄**」，並即時檢視各來源讀取狀態表（成功筆數 / 失敗原因）。亦支援手動輸入路徑或上傳單一檔案（可跨 OS 檢視）。
-- **主畫面**：依「有成功讀到資料的來源」動態建立 `st.tabs` 分頁；每個分頁顯示原始路徑、可排序的 `st.dataframe`、關鍵字篩選框與一鍵匯出 CSV 按鈕（UTF-8 with BOM，Excel 相容）。
+- **主畫面**：依「有成功讀到資料的來源」動態建立 `st.tabs` 分頁；每個分頁顯示原始路徑、可排序的 `st.dataframe`、快速搜尋與來源欄位專屬的進階篩選。
+- **進階篩選**：每個來源可選多個欄位各設一項條件，支援文字、UTC 日期時間、數值、低基數選項、布林、空值與空白；區間由單一條件設定。可選全部條件（AND）或任一條件（OR），快速搜尋會再與進階條件採 AND。日期只使用 UTC；數字字串預設仍視為文字，可在條件中覆寫型別。
+- **分頁與匯出**：顯示已載入筆數、符合筆數和目前頁範圍。CSV 匯出所有符合的「已載入」資料列（UTF-8 with BOM），不是只匯出目前頁；若 reader 有讀取上限，篩選不會涵蓋尚未載入的紀錄。
+- **遮罩一致性**：啟用 PII 遮罩時，表格、快速搜尋、進階篩選與 CSV 都使用遮罩後的值；完整命令或巢狀欄位中的秘密仍可能無法自動辨識。
 
 ## 測試與模擬資料
 
@@ -116,6 +119,14 @@ Drawing/
   }
 }
 ```
+
+### 使用 OpenCode Go 測試 MCP（不需 OpenAI API Key）
+
+專案根目錄的 `opencode.json` 會讓 OpenCode 啟動本機 `mcp_server.py`。在此目錄執行 `opencode --model opencode-go/gpt-6-luna`，即可讓 OpenCode Go 作為 MCP client 呼叫 ForensicMind 工具；本路徑不使用 `OPENAI_API_KEY`。亦可先用 `opencode mcp list` 確認 `forensic-mind` 顯示為 `connected`。
+
+可先用 mock evidence 驗證工具鏈：請 OpenCode 使用 `ingest_and_verify_evidence` 載入 `sample_data/mock_linux_auth.log`，再呼叫 `get_activity_summary` 檢查結果。Streamlit 的 `agent/investigator.py` 仍是獨立的 OpenAI Function Calling 路徑；這個設定是讓 OpenCode Go 作為 MCP host，不會把 Streamlit Agent 改接到 OpenCode Go。
+
+**隱私提醒**：MCP 工具回傳的證據內容會提供給所選模型；PII 遮罩預設關閉，OpenCode Go 可能會把內容送往其模型服務。請先用 mock evidence 測試，只對有權送往該服務的資料執行調查。
 
 ## 相關文件
 - [SPEC.md](SPEC.md)：技術規格書與原生來源欄位定義

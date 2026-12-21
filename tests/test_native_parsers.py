@@ -550,6 +550,8 @@ def test_windows_prefetch_scca_and_mam(tmp_path: Path) -> None:
     assert res.status == "ok"
     row = res.rows[0]
     assert row["程式名稱"] == "POWERSHELL.EXE"
+    assert row["檔名"] == pf_scca.name
+    assert row["讀取狀態"] == "成功"
     assert row["執行次數"] == 7
     assert row["最後執行時間_UTC"] == "2026-12-14T17:55:00+00:00"
     assert row["Prefetch雜湊"] == "1234ABCD"
@@ -560,8 +562,51 @@ def test_windows_prefetch_scca_and_mam(tmp_path: Path) -> None:
     res_mam = prefetch.read_prefetch(pf_mam)
     assert res_mam.status == "ok"
     assert res_mam.rows[0]["程式名稱"] == "CMD.EXE"
+    assert res_mam.rows[0]["讀取狀態"] == "部分可讀"
     assert res_mam.rows[0]["Prefetch雜湊"] == "DEADBEEF"
     assert "MAM" in res_mam.rows[0]["格式版本"]
+
+
+def test_prefetch_directory_returns_one_row_per_file_and_warns_on_limits(
+    tmp_path: Path,
+) -> None:
+    prefetch_dir = tmp_path / "Prefetch"
+    prefetch_dir.mkdir()
+
+    scca = bytearray(0xA0)
+    struct.pack_into("<I", scca, 0x00, 23)
+    scca[0x04:0x08] = b"SCCA"
+    exe_name = "BROWSER.EXE".encode("utf-16-le")
+    scca[0x10 : 0x10 + len(exe_name)] = exe_name
+    struct.pack_into("<I", scca, 0x4C, 0x11111111)
+    last_run = datetime(2026, 12, 20, 10, 0, tzinfo=timezone.utc)
+    struct.pack_into("<Q", scca, 0x80, _utc_to_filetime(last_run))
+    struct.pack_into("<I", scca, 0x98, 12)
+    (prefetch_dir / "BROWSER.EXE-11111111.pf").write_bytes(bytes(scca))
+    (prefetch_dir / "CMD.EXE-22222222.PF").write_bytes(
+        b"MAM\x04" + struct.pack("<I", 20480) + b"\x00" * 32
+    )
+    (prefetch_dir / "BROKEN.pf").write_bytes(b"bad")
+
+    result = prefetch.read_prefetch(prefetch_dir)
+    rows_by_name = {row["檔名"]: row for row in result.rows}
+
+    assert result.status == "ok"
+    assert result.row_count == 3
+    assert set(rows_by_name) == {
+        "BROWSER.EXE-11111111.pf",
+        "CMD.EXE-22222222.PF",
+        "BROKEN.pf",
+    }
+    assert rows_by_name["BROWSER.EXE-11111111.pf"]["讀取狀態"] == "成功"
+    assert rows_by_name["BROWSER.EXE-11111111.pf"]["執行次數"] == 12
+    assert rows_by_name["CMD.EXE-22222222.PF"]["讀取狀態"] == "部分可讀"
+    assert rows_by_name["BROKEN.pf"]["讀取狀態"] == "解析失敗"
+    assert any("解析失敗" in warning for warning in result.warnings)
+
+    limited = prefetch.read_prefetch(prefetch_dir, max_files=2)
+    assert limited.row_count == 2
+    assert any("另有 1 個" in warning for warning in limited.warnings)
 
 
 def test_graceful_degradation_on_permission_error_and_missing_file(tmp_path: Path) -> None:

@@ -365,15 +365,38 @@ def test_investigator_multi_turn_tool_calling_loop(tmp_path: Path) -> None:
 def test_streamlit_app_smoke_render_and_local_scan(monkeypatch) -> None:
     def fake_scan_and_read(source_ids=None, os_type=None):
         detected_os = os_type or "linux"
-        return detected_os, [
-            ReadResult(
-                source_id=source_id,
-                source_name=source_id,
-                os_type=detected_os,
-                status="empty",
+        results = []
+        for index, source_id in enumerate(source_ids or []):
+            rows = (
+                [
+                    {
+                        "時間_UTC": "2026-03-01T00:00:00+00:00",
+                        "使用者": "alice",
+                        "事件類型": "ssh_login_failed",
+                        "連接埠": 22,
+                    },
+                    {
+                        "時間_UTC": "2026-03-01T01:00:00+00:00",
+                        "使用者": "bob",
+                        "事件類型": "ssh_login_success",
+                        "連接埠": 2222,
+                    },
+                ]
+                if index == 0
+                else []
             )
-            for source_id in source_ids or []
-        ]
+            results.append(
+                ReadResult(
+                    source_id=source_id,
+                    source_name=source_id,
+                    os_type=detected_os,
+                    status="ok" if rows else "empty",
+                    rows=rows,
+                    columns=list(rows[0]) if rows else [],
+                    row_count=len(rows),
+                )
+            )
+        return detected_os, results
 
     monkeypatch.setattr("core.scanner.scan_and_read_local_os", fake_scan_and_read)
     app_path = Path(__file__).resolve().parent.parent / "app.py"
@@ -390,3 +413,36 @@ def test_streamlit_app_smoke_render_and_local_scan(monkeypatch) -> None:
     scan_btn.click().run()
     assert not at.exception
     assert len(at.session_state["read_results"]) > 0
+    assert any("快速搜尋" in text.label for text in at.text_input)
+    assert any("選擇篩選欄位" in control.label for control in at.multiselect)
+
+    field_control = next(
+        control for control in at.multiselect if "選擇篩選欄位" in control.label
+    )
+    field_control.set_value(["使用者"]).run()
+    value_control = next(text for text in at.text_input if text.label == "值")
+    value_control.set_value("alice")
+    apply_button = next(
+        button for button in at.form_submit_button if button.label == "套用進階條件"
+    )
+    apply_button.click().run()
+    assert not at.exception
+    assert not at.error, [error.value for error in at.error]
+    assert at.session_state["advanced_fields_linux_auth_log"] == ["使用者"]
+    assert at.session_state["advanced_rules_linux_auth_log"]
+    source_frame = next(table.value for table in at.dataframe if "使用者" in table.value.columns)
+    assert source_frame["使用者"].tolist() == ["alice"]
+
+    reset_button = next(button for button in at.button if button.label == "重設此來源篩選")
+    reset_button.click().run()
+    assert not at.exception
+    source_frame = next(table.value for table in at.dataframe if "使用者" in table.value.columns)
+    assert source_frame["使用者"].tolist() == ["alice", "bob"]
+
+    field_control = next(
+        control for control in at.multiselect if "選擇篩選欄位" in control.label
+    )
+    field_control.set_value(["時間_UTC"]).run()
+    assert not at.exception
+    assert any("日期（UTC）" in control.label for control in at.date_input)
+    assert any("時間（UTC）" in control.label for control in at.time_input)

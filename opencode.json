@@ -1,0 +1,12 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "forensic-mind": {
+      "type": "local",
+      "command": ["uv", "run", "python", "mcp_server.py"],
+      "cwd": ".",
+      "enabled": true,
+      "timeout": 30000
+    }
+  }
+}

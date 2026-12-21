@@ -153,7 +153,7 @@ Drawing/ (forensic-mind)
 | 2 | Jump Lists (`.automaticDestinations-ms`) | `%APPDATA%\Microsoft\Windows\Recent\AutomaticDestinations\` | 常用/近期存取檔案、對應 AppId、項目序列與存取資訊 | 以二進位結構解析（可用 OleFile/專用 parser）；無法完整解析時保留 raw metadata 與錯誤註記 |
 | 3 | Recent 捷徑 (`.lnk`) | `%APPDATA%\Microsoft\Windows\Recent\` | 最近開啟檔案捷徑、原始目標路徑、工作目錄、參數、時間戳 | 解析 LNK 結構（target path、timestamps、volume/share info）；保留來源 lnk 路徑 |
 | 4 | 資源回收筒 `$I` / `$R` | `C:\$Recycle.Bin\<SID>\` | 刪除檔案原始路徑、大小、刪除時間（$I metadata；$R 實體內容） | 配對 `$I`/`$R`；解析 `$I` 版本格式；顯示 SID 與原始路徑 |
-| 5 | Prefetch (`.pf`) | `C:\Windows\Prefetch\` | 程式名稱、執行次數、最近執行時間、相關檔案痕跡（依版本） | 解析 PF header/version；不同 Windows 版本欄位可能不同，缺欄位要容錯 |
+| 5 | Prefetch (`.pf`) | `C:\Windows\Prefetch\` | 每個 `.pf` 各列一筆，保留檔名/路徑並顯示可解析的程式名稱、執行次數、最後執行時間與雜湊 | 解析 SCCA header/version；MAM 壓縮檔目前標示部分可讀並保留基本中繼資料；掃描上限與逐檔失敗需明確警告 |
 | 6 | SRUM `srudb.dat` | `C:\Windows\System32\sru\SRUDB.dat` | 應用程式網路流量/資源使用（ESE DB） | 檔案常被鎖定；必要時複製到 tempdir 再讀；優先讀取可解析表格並保留原始欄位 |
 | 7 | Event Logs (`.evtx`) | `C:\Windows\System32\winevt\Logs\` | 開關機、登入/登出、系統/安全事件 | 可依常見 log（System/Security）優先；解析事件 ID、時間、Provider、Level、Message/XML 摘要 |
 | 8 | Registry Hive `NTUSER.DAT` | `%USERPROFILE%\NTUSER.DAT` | 使用者層級 MRU、UserAssist 等執行/開啟痕跡 | 系統鎖檔常見；必要時 temp copy。先提供 raw key/value 檢視與已知路徑（如 RecentDocs、UserAssist）解碼 |
@@ -239,7 +239,11 @@ Drawing/ (forensic-mind)
 - **主畫面（依來源分頁 Tabs）**
   - 每個資料來源一個 Tab（不做單一混合時間軸）
   - 每個 Tab 使用 `st.dataframe` 顯示該來源最完整可讀欄位
-  - 提供：關鍵字搜尋、欄位排序、列數限制、CSV 下載
+  - 提供全欄位快速搜尋與依該來源實際欄位建立的進階篩選；每欄可設一項條件，支援文字、UTC 日期時間、數值、選項、布林、空值/空白條件與型別覆寫
+  - 進階篩選支援全部條件（AND）或任一條件（OR）；快速搜尋結果再與進階條件採 AND
+  - 提供分頁與 CSV 下載；CSV 匯出全部符合的已載入資料列，而非僅目前頁
+  - 篩選型別依每個來源的欄位值保守推斷，原始欄位與來源語意不得因篩選而改寫；`*_UTC` 使用 UTC 比較，原始 epoch 數值不自動解讀為日期
+  - 啟用 PII 遮罩時，篩選與匯出皆只使用遮罩後顯示的值
   - 顯示來源路徑、讀取狀態、警告（鎖檔已改讀 temp copy / 權限不足 / 部分欄位無法解析）
 
 - **可選輔助區塊**
